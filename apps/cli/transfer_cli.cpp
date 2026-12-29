@@ -116,7 +116,7 @@ int run_transfer_cli(int argc, wchar_t **argv) {
     for (const auto &r : parsed.resolved->resources)
       descriptors.push_back(r.descriptor);
     require(plan.acceptResolved(parsed.request, std::move(descriptors),
-                                gsdl::sources::adapter_version));
+                                gsdl::sources::adapter_version_for(parsed.request->plan.source)));
     if (resolving) {
       auto capture = plan.captureSave(output.wstring());
       gsdl::storage::save_plan_atomic(
@@ -125,7 +125,7 @@ int run_transfer_cli(int argc, wchar_t **argv) {
                      : gsdl::storage::PublishMode::create_new});
       require(plan.acceptSaved(capture));
       std::cout << "{\"ok\":true,\"command\":\"resolve\",\"plan\":"
-                << gsdl::storage::encode_plan(plan.snapshot()->plan)
+                << gsdl::storage::encode_redacted_plan(plan.snapshot()->plan)
                 << ",\"checks\":[";
       bool first = true;
       for (const auto &r : parsed.resolved->resources) {
@@ -135,6 +135,11 @@ int run_transfer_cli(int argc, wchar_t **argv) {
         std::cout << "{\"id\":" << quote(gsdl::net::wide(r.descriptor.id))
                   << ",\"expectedMd5\":" << quote(gsdl::net::wide(r.md5))
                   << "}";
+      }
+      std::cout << "],\"skipped\":[";
+      for (std::size_t i = 0; i < parsed.resolved->skipped.size(); ++i) {
+        if (i) std::cout << ',';
+        std::cout << quote(parsed.resolved->skipped[i]);
       }
       std::cout << "]}\n";
       return 0;

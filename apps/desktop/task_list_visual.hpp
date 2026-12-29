@@ -154,7 +154,7 @@ inline TaskListLayout render_task_list(Frame &f,const TaskListVisualModel &m) {
   box({0,footer,width,height},th::panel);
   box({tl::sidebarWidth,footer,width,footer+1.f/f.dpi},th::border);
   label({tl::sidebarInset,footer,width-tl::sidebarInset,height},
-        m.status.empty()?L"粘贴影石 3D 时光舱公开链接，开始新的下载。":m.status,
+        m.status.empty()?L"粘贴影石 3D 时光舱或 Remy3D 公开链接，开始新的下载。":m.status,
         th::fontSmall,tl::secondaryText);
   // Parents first so nested controls always appear above the row surface.
   for(const auto &hit:layout.hits)if(hit.row) {

@@ -57,9 +57,9 @@ ctest --preset windows-release
 
 测试覆盖计划历史、存储、下载、队列、文本、CLI 和视觉矩阵。图形测试依赖实际驱动环境；测试通过不代表真实窗口、中文 IME、所有 DPI 或全部来源分享形式都已验证。
 
-面向 `main` 的 PR、`main` 推送及手动触发会执行 GitHub Actions 的 `Windows x64 checks`：在 Windows 2022 上构建 Release，并运行无需 Vulkan 呈现设备的测试。检查只排除 `graphics.skia_vulkan_worker`；其余当前 10 项必须全部执行并通过，缺少注册、漏测、重复、禁用或跳过都会失败。JUnit 报告作为 Actions artifact 保留 14 天。
+面向 `main` 的 PR、`main` 推送及手动触发会执行 GitHub Actions 的 `Windows x64 checks`：在 Windows 2022 上构建 Release，并运行无需 Vulkan 呈现设备的测试。检查只排除 `graphics.skia_vulkan_worker`；其余当前 11 项必须全部执行并通过，缺少注册、漏测、重复、禁用或跳过都会失败。JUnit 报告作为 Actions artifact 保留 14 天。
 
-PR 与 Release 共用 `tools/test-hosted.ps1`。该脚本核对 CTest 注册清单和实际报告，新增测试默认纳入。本地 `-Verify` 仍运行完整 11 项，不受托管配置影响；托管检查不替代实际窗口、GPU、中文 IME 和焦点验证。ZIP 打包和 Release 步骤见 [发布说明](releasing.md)。
+PR 与 Release 共用 `tools/test-hosted.ps1`。该脚本核对 CTest 注册清单和实际报告，新增测试默认纳入。本地 `-Verify` 仍运行完整 12 项，不受托管配置影响；托管检查不替代实际窗口、GPU、中文 IME 和焦点验证。ZIP 打包和 Release 步骤见 [发布说明](releasing.md)。
 
 ## 贡献边界
 

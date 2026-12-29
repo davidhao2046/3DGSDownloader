@@ -149,7 +149,7 @@ struct RenderHost {
       bool planEncodingFailed = false;
       try {
         if (f.plan)
-          encodedPlan = gsdl::storage::encode_plan(f.plan->plan);
+          encodedPlan = gsdl::storage::encode_redacted_plan(f.plan->plan);
       } catch (...) {
         planEncodingFailed = true;
       }

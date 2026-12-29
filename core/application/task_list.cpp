@@ -28,6 +28,7 @@ void merge_report(transfer::Report &into, transfer::Report from) {
   if (!from.receiptPath.empty())
     into.receiptPath = std::move(from.receiptPath);
   into.warning = std::move(from.warning);
+  into.skippedIds = std::move(from.skippedIds);
 }
 } // namespace
 
@@ -122,7 +123,7 @@ Result TaskListService::add(std::wstring_view link, std::wstring_view directory,
   }
   plan.outputDirectory = directory;
   if (start && plan.source.shareUrl.empty())
-    return {false, false, L"请输入影石 3D 时光舱公开分享链接"};
+    return {false, false, L"请输入影石 3D 时光舱或 Remy3D 公开分享链接"};
   if (start && directory.empty())
     return {false, false, L"请选择下载文件夹"};
   if (start && !portReady())
@@ -162,7 +163,7 @@ Result TaskListService::enqueue(std::string_view id, bool download) {
     return {false, false, L"下载服务尚未就绪"};
   const auto request = entry->plans.snapshot();
   if (request->plan.internalFixture || request->plan.source.shareUrl.empty())
-    return {false, false, L"请输入真实的影石 3D 时光舱公开分享链接"};
+    return {false, false, L"请输入影石 3D 时光舱或 Remy3D 公开分享链接"};
   if (download && request->plan.outputDirectory.empty())
     return {false, false, L"请选择下载文件夹"};
   if (auto valid = validate_plan(request->plan); !valid)
@@ -317,7 +318,7 @@ void TaskListService::complete(transfer::Completion completion) {
   for (const auto &remote : completion.resolved->resources)
     resources.push_back(remote.descriptor);
   const auto accepted = entry->plans.acceptResolved(
-      job.request, std::move(resources), sources::adapter_version);
+      job.request, std::move(resources), sources::adapter_version_for(job.request->plan.source));
   if (!accepted) {
     entry->state = TaskState::Failed;
     entry->error = accepted.error;

@@ -26,7 +26,7 @@ struct Headers {
 };
 using OnHeaders = std::function<bool(const Headers &)>;
 using OnBytes = std::function<void(std::string_view)>;
-enum class Route { page, asset, loopback_test };
+enum class Route { page, asset, remy_page, remy_asset, loopback_test };
 struct Url {
   std::wstring host, path, target;
   unsigned short port{};

@@ -67,6 +67,7 @@ WorkspaceSnapshot fixture() {
   s.recentDirectories={L"D:\\其他目录",L"D:\\下载测试"};
   s.lastUsedBaseDirectory=L"D:\\确认下载目录";
   s.selectionPreferences={true,{{"primaryModel",false},{"cameraData",true},{"voxelArchive",false},{"effectVideo1",true},{"effectVideo2",false}}};
+  s.remySelectionPreferences={true,{{"primaryModel",true},{"cameraData",false},{"initialView",true},{"audio",true}}};
   s.tasks.push_back({"task-1",
                      store.snapshot(),
                      store.target(),
@@ -90,12 +91,26 @@ void codec() {
   require(decoded.recentDirectories==s.recentDirectories,"recent directories independent roundtrip");
   require(decoded.lastUsedBaseDirectory==s.lastUsedBaseDirectory &&
           decoded.selectionPreferences==s.selectionPreferences,"confirmed directory and checked/unchecked preferences roundtrip");
-  auto v2=replace(encoded,"\"schemaVersion\":3","\"schemaVersion\":2");
+  require(decoded.remySelectionPreferences==s.remySelectionPreferences,
+          "Remy preferences independent roundtrip");
+  auto v3=replace(encoded,"\"schemaVersion\":4","\"schemaVersion\":3");
+  const auto remyBegin=v3.find(",\"remySelectionPreferences\":");
+  const auto remyEnd=v3.find(",\"recentDirectories\":",remyBegin);
+  v3.erase(remyBegin,remyEnd-remyBegin);
+  for(std::size_t i=0;i<s.tasks.size();++i)
+    v3=replace(v3,",\"skippedIds\":[]","");
+  const auto legacy3=decode_workspace(v3);
+  require(legacy3.selectionPreferences==s.selectionPreferences &&
+          legacy3.lastUsedBaseDirectory==s.lastUsedBaseDirectory &&
+          legacy3.remySelectionPreferences==SelectionPreferences{} &&
+          legacy3.tasks[0].report.skippedIds.empty(),"v3 preferences belong only to Insta360");
+  auto v2=replace(v3,"\"schemaVersion\":3","\"schemaVersion\":2");
   const auto preferenceBegin=v2.find(",\"lastUsedBaseDirectory\":");
   const auto preferenceEnd=v2.find(",\"recentDirectories\":",preferenceBegin);
   v2.erase(preferenceBegin,preferenceEnd-preferenceBegin);
   auto legacy2=decode_workspace(v2);
   require(legacy2.lastUsedBaseDirectory.empty() && !legacy2.selectionPreferences.remembered &&
+          !legacy2.remySelectionPreferences.remembered &&
           legacy2.recentDirectories==s.recentDirectories,"v2 does not mistake last browsed directory for confirmed destination");
   auto v1=replace(v2,"\"schemaVersion\":2","\"schemaVersion\":1");
   const auto recentBegin=v1.find(",\"recentDirectories\":[");
@@ -103,7 +118,8 @@ void codec() {
   v1.erase(recentBegin,recentEnd+1-recentBegin);
   auto legacy=decode_workspace(v1);
   require(legacy.lastDirectory==s.lastDirectory && legacy.recentDirectories.empty(),"legacy directory migrates without recent list");
-  require(legacy.lastUsedBaseDirectory.empty() && !legacy.selectionPreferences.remembered,"v1 gets no invented preference history");
+  require(legacy.lastUsedBaseDirectory.empty() && !legacy.selectionPreferences.remembered &&
+          !legacy.remySelectionPreferences.remembered,"v1 gets no invented preference history");
   require(decoded.tasks[0].plan == s.tasks[0].document->plan,
           "strict plan roundtrip");
   require(decoded.tasks[0].id == "task-1" &&
@@ -138,7 +154,7 @@ void codec() {
   rejects(
       [&] {
         decode_workspace(
-            replace(encoded, "\"schemaVersion\":3", "\"schemaVersion\":9"));
+            replace(encoded, "\"schemaVersion\":4", "\"schemaVersion\":9"));
       },
       "future schema accepted");
   rejects(
@@ -155,6 +171,11 @@ void codec() {
       "duplicate field accepted");
   rejects([&] {decode_workspace(replace(encoded,"\"cameraData\":true","\"cameraData\":1"));},"numeric preference accepted");
   rejects([&] {decode_workspace(replace(encoded,"\"cameraData\":true","\"unknownData\":true"));},"unknown preference accepted");
+  rejects([&] {decode_workspace(replace(encoded,"\"cameraData\":true","\"audio\":true"));},"Remy preference in Insta360 accepted");
+  rejects([&] {decode_workspace(replace(encoded,"\"audio\":true","\"effectVideo1\":true"));},"Insta360 preference in Remy accepted");
+  rejects([&] {decode_workspace(replace(encoded,"\"audio\":true","\"audio\":1"));},"numeric Remy preference accepted");
+  rejects([&] {decode_workspace(replace(encoded,"\"skippedIds\":[]","\"skippedIds\":[\"https://bad\"]"));},"unsafe skipped ID accepted");
+  rejects([&] {decode_workspace(replace(encoded,"\"skippedIds\":[]","\"skippedIds\":[\"a\",\"a\"]"));},"duplicate skipped ID accepted");
   rejects([&] {decode_workspace(replace(encoded,"\"remembered\":true","\"remembered\":false"));},"uncommitted choices accepted");
   rejects(
       [&] { decode_workspace(replace(encoded, "\"task-2\"", "\"task-1\"")); },
@@ -201,6 +222,12 @@ void codec() {
   rejects([&] {encode_workspace(invalid);},"invalid confirmed directory accepted");
   invalid=s;invalid.selectionPreferences.choices["https://secret"]=true;
   rejects([&] {encode_workspace(invalid);},"arbitrary preference key accepted");
+  invalid=s;invalid.remySelectionPreferences.choices["voxelArchive"]=false;
+  rejects([&] {encode_workspace(invalid);},"wrong provider preference key accepted");
+  invalid=s;invalid.tasks[1].report.skippedIds={std::string(129,'a')};
+  rejects([&] {encode_workspace(invalid);},"overlong skipped ID accepted");
+  invalid=s;invalid.tasks[1].report.skippedIds.resize(4097,"id");
+  rejects([&] {encode_workspace(invalid);},"excess skipped IDs accepted");
 }
 void selection_preferences() {
   std::vector<Resource> files{
@@ -242,6 +269,76 @@ void selection_preferences() {
   renamed.displayName=L"metadata.json";renamed.format=L"JSON";
   require(resource_preference_key(renamed).empty(),"ordinary json not treated as camera data");
 }
+void mixed_workspace(const std::filesystem::path &root) {
+  auto insta = make_empty_plan();
+  auto remy = make_empty_plan();
+  require(bool(canonical_share_url(L"https://app.insta360.com/3dspace/detail/GS3Dexample",
+                                   insta.source)), "synthetic Insta360 share");
+  const auto share = std::wstring(L"https://www.remy3d.cn/share/"
+      L"eyJzZXJpYWxpemUiOiIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIs"
+      L"InNoYXJlTG9jYWwiOnRydWUsInNoYXJlQXVkaW8iOnRydWV9.") + std::wstring(64,L'a');
+  require(bool(canonical_share_url(share,remy.source)), "synthetic Remy share");
+  insta.resources={{"i-model",L"1_3DGS.sog",L"SOG",L"1_3DGS.sog",false,{}},
+                   {"i-camera",L"2_cameras.json",L"JSON",L"2_cameras.json",true,{}}};
+  auto &files=remy.resources;
+  files={{"r-model",L"3DGS.sog",L"SOG",L"模型.sog",false,{}},
+         {"r-camera",L"cameras.json",L"JSON",L"相机.json",false,{}},
+         {"r-view",L"3DGS.json",L"json",L"起点.json",false,{}},
+         {"r-splat",L"3DGS.splat",L"SPLAT",L"模型.splat",true,{}},
+         {"r-audio",L"audio.mp3",L"MP3",L"音频.mp3",true,{}},
+         {"r-cover",L"cover.jpg",L"JPG",L"封面.jpg",true,{}},
+         {"r-preview",L"display_video.mp4",L"MP4",L"展示.mp4",true,{}},
+         {"r-video",L"3DGS.mp4",L"MP4",L"视频.mp4",true,{}},
+         {"r-cloud",L"pcd.ply",L"PLY",L"点云.ply",true,{}},
+         {"r-transform",L"transforms.json",L"JSON",L"变换.json",true,{}},
+         {"r-other",L"model.sog",L"SOG",L"其他.sog",true,{}}};
+  WorkspaceSnapshot s;
+  remember_selection_preferences(s.selectionPreferences,insta.resources,insta.source.provider);
+  apply_selection_preferences(files,s.remySelectionPreferences,remy.source.provider);
+  require(files[0].included && files[1].included && files[2].included &&
+          std::none_of(files.begin()+3,files.end(),[](const auto &r){return r.included;}),
+          "Remy defaults select only primary SOG, cameras and initial view");
+  files[1].included=false;
+  files[2].included=false;
+  for(std::size_t i=3;i<10;++i)files[i].included=i!=7;
+  remember_selection_preferences(s.remySelectionPreferences,files,remy.source.provider);
+  const auto &prefs=s.remySelectionPreferences.choices;
+  require(prefs.at("primaryModel") && !prefs.at("cameraData") && !prefs.at("initialView") &&
+          prefs.at("splatModel") && prefs.at("audio") && prefs.at("cover") &&
+          prefs.at("displayVideo") && !prefs.at("localVideo") &&
+          prefs.at("pointCloud") && prefs.at("transforms"), "Remy optional categories independent");
+  const auto confirmed=s.remySelectionPreferences;
+  remember_selection_preferences(s.remySelectionPreferences,{files[0]},remy.source.provider);
+  require(s.remySelectionPreferences==confirmed,"absent Remy categories do not erase choices");
+  DocumentStore first,second;
+  require(bool(first.replaceLoaded(insta,{})) && bool(second.replaceLoaded(remy,{})),
+          "mixed plans accepted");
+  transfer::Report report;
+  report.skippedIds={"r-audio","r-cover"};
+  s.tasks.push_back({"insta",first.snapshot(),{},TaskState::Ready,{},{}});
+  s.tasks.push_back({"remy",second.snapshot(),{},TaskState::Succeeded,report,{}});
+  const auto path=root/L"mixed.json";
+  save_workspace_atomic(path,s);
+  require(contents(path).find("eyJzZXJpYWxpemUi")==std::string::npos,
+          "Remy token is not stored in plaintext");
+  auto loaded=read_workspace(path);
+  require(loaded && loaded->tasks.size()==2 && loaded->tasks[0].plan==insta &&
+          loaded->tasks[1].plan==remy,"mixed plans survive disk reopen");
+  auto next=files;
+  for(auto &row:next)row.included=!row.included;
+  apply_selection_preferences(next,loaded->remySelectionPreferences,remy.source.provider);
+  require(next==files,"Remy check and uncheck choices restored after restart");
+  auto nextInsta=insta.resources;
+  nextInsta[0].included=true;
+  nextInsta[1].included=false;
+  apply_selection_preferences(nextInsta,loaded->selectionPreferences,insta.source.provider);
+  require(nextInsta==insta.resources,"Remy confirmation leaves Insta360 choices untouched");
+  TaskListService restored;
+  require(bool(restored.restore(std::move(loaded->tasks))) &&
+          restored.find("insta") && restored.find("remy") &&
+          restored.find("remy")->report.skippedIds==report.skippedIds && !restored.busy(),
+          "mixed task restore retains skipped resources without starting network work");
+}
 void atomic(const std::filesystem::path &root) {
   const auto path = root / L"自动保存" / L"任务列表.json";
   require(!read_workspace(path), "first launch should be missing");
@@ -252,6 +349,7 @@ void atomic(const std::filesystem::path &root) {
   after.lastDirectory = L"E:\\新目录";
   after.lastUsedBaseDirectory=L"E:\\新确认目录";
   after.selectionPreferences.choices["cameraData"]=false;
+  after.remySelectionPreferences.choices["initialView"]=false;
   for (auto fault : {SaveFault::before_write, SaveFault::after_write,
                      SaveFault::before_publish}) {
     rejects([&] { save_workspace_atomic(path, after, fault); },
@@ -268,8 +366,10 @@ void atomic(const std::filesystem::path &root) {
   save_workspace_atomic(path, after);
   require(read_workspace(path)->lastDirectory == after.lastDirectory,
           "successful replacement missing");
-  require(read_workspace(path)->lastUsedBaseDirectory==after.lastUsedBaseDirectory &&
-          read_workspace(path)->selectionPreferences==after.selectionPreferences,"confirmed preferences survive disk reopen");
+  const auto reopened=read_workspace(path);
+  require(reopened && reopened->lastUsedBaseDirectory==after.lastUsedBaseDirectory &&
+          reopened->selectionPreferences==after.selectionPreferences &&
+          reopened->remySelectionPreferences==after.remySelectionPreferences,"confirmed preferences survive disk reopen");
   require(before.lastDirectory != after.lastDirectory,
           "snapshot fixture mutated");
   rejects([&] { save_workspace_atomic(path.parent_path(), after); },
@@ -342,6 +442,7 @@ int main() {
     TempDirectory temp;
     selection_preferences();
     codec();
+    mixed_workspace(temp.path);
     atomic(temp.path);
     worker(temp.path);
     std::cout << "workspace strict_codec atomic_preservation fifo_generation "

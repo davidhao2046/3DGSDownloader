@@ -1,5 +1,6 @@
 #include "plan_storage.hpp"
 #include <windows.h>
+#include <dpapi.h>
 #include <charconv>
 #include <limits>
 #include <map>
@@ -36,6 +37,74 @@ std::string utf8(std::wstring_view text) {
     WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
         static_cast<int>(text.size()), out.data(), n, nullptr, nullptr);
     return out;
+}
+
+// Unlike a public Insta360 identifier, the Remy3D path contains the share
+// credential. Only the current Windows user can reopen this field. Bind the
+// protected blob to the document and capture, preserving the v1 envelope.
+constexpr std::string_view protected_prefix = "dpapi-user-v1:";
+constexpr std::string_view hex_digits = "0123456789abcdef";
+constexpr std::size_t max_blob_bytes = 16384;
+struct ProtectedBuffer {
+    DATA_BLOB data{};
+    ProtectedBuffer() = default;
+    ProtectedBuffer(const ProtectedBuffer&) = delete;
+    ProtectedBuffer& operator=(const ProtectedBuffer&) = delete;
+    ~ProtectedBuffer() {
+        if (data.pbData) {
+            SecureZeroMemory(data.pbData, data.cbData);
+            LocalFree(data.pbData);
+        }
+    }
+};
+DATA_BLOB blob(std::string& bytes) {
+    return {static_cast<DWORD>(bytes.size()), reinterpret_cast<BYTE*>(bytes.data())};
+}
+std::string share_context(const DownloadPlan& plan) {
+    return "3DGSDownloader/Remy3D/v1/" + plan.planId + "/" + plan.source.captureId;
+}
+std::string protect_share_url(const DownloadPlan& plan) {
+    auto url = utf8(plan.source.shareUrl);
+    auto context = share_context(plan);
+    auto input = blob(url), entropy = blob(context);
+    ProtectedBuffer output;
+    const auto ok = CryptProtectData(&input, nullptr, &entropy, nullptr, nullptr,
+                                     CRYPTPROTECT_UI_FORBIDDEN, &output.data);
+    const auto code = ok ? ERROR_SUCCESS : GetLastError();
+    SecureZeroMemory(url.data(), url.size());
+    if (!ok || !output.data.cbData || output.data.cbData > max_blob_bytes)
+        throw StorageError({L"Windows 无法保护 Remy3D 分享链接，未保存。请检查当前用户配置后重试。",
+                            "protect_share", code, {}});
+    std::string encoded(protected_prefix);
+    encoded.reserve(encoded.size() + output.data.cbData * 2);
+    for (DWORD i = 0; i < output.data.cbData; ++i) {
+        const auto byte = output.data.pbData[i];
+        encoded += hex_digits[byte >> 4];
+        encoded += hex_digits[byte & 15];
+    }
+    return encoded;
+}
+std::wstring restore_share_url(const DownloadPlan& plan, std::string_view encoded) {
+    if (!encoded.starts_with(protected_prefix))
+        invalid(L"Remy3D 分享链接的保护格式无效，原文件保持不变。请使用公开分享链接新建下载。");
+    encoded.remove_prefix(protected_prefix.size());
+    if (encoded.empty() || encoded.size() > max_blob_bytes * 2 || encoded.size() % 2 ||
+        encoded.find_first_not_of(hex_digits) != encoded.npos)
+        invalid(L"Remy3D 分享链接的保护数据损坏，原文件保持不变。请使用公开分享链接新建下载。");
+    std::string bytes;
+    bytes.reserve(encoded.size() / 2);
+    for (std::size_t i = 0; i < encoded.size(); i += 2)
+        bytes += static_cast<char>((hex_digits.find(encoded[i]) << 4) | hex_digits.find(encoded[i + 1]));
+    auto context = share_context(plan);
+    auto input = blob(bytes), entropy = blob(context);
+    ProtectedBuffer output;
+    if (!CryptUnprotectData(&input, nullptr, &entropy, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &output.data))
+        throw StorageError({L"无法恢复 Remy3D 分享链接，原文件保持不变。请用保存时的 Windows 帐户打开，或重新粘贴分享链接新建下载。",
+                            "restore_share", GetLastError(), {}});
+    if (!output.data.cbData || output.data.cbData > max_blob_bytes)
+        invalid(L"Remy3D 分享链接的内容无效。请使用公开分享链接新建下载。");
+    return wide({reinterpret_cast<const char*>(output.data.pbData), output.data.cbData});
 }
 struct Json {
     using Array = std::vector<Json>;
@@ -187,7 +256,9 @@ DownloadPlan decode_plan(std::string_view bytes) {
     plan.createdUtc=str(o,"createdUtc");plan.modifiedUtc=str(o,"modifiedUtc");
     plan.internalFixture=typed<bool>(field(o,"internalFixture"));
     const auto& source=object(field(o,"source"),{"provider","captureId","shareUrl","adapterVersion"});
-    plan.source={str(source,"provider"),str(source,"captureId"),wstr(source,"shareUrl"),str(source,"adapterVersion")};
+    plan.source={str(source,"provider"),str(source,"captureId"),{},str(source,"adapterVersion")};
+    plan.source.shareUrl=plan.source.provider=="remy3d"
+        ? restore_share_url(plan,str(source,"shareUrl")) : wstr(source,"shareUrl");
     for(const auto& item:typed<Json::Array>(field(o,"resources"))) {
         const auto& r=object(item,{"id","displayName","format","outputName","included","expectedBytes"});
         Resource resource{str(r,"id"),wstr(r,"displayName"),wstr(r,"format"),wstr(r,"outputName"),typed<bool>(field(r,"included")),{}};
@@ -198,14 +269,19 @@ DownloadPlan decode_plan(std::string_view bytes) {
     if(!check) throw StorageError({check.error,"validate",0,{}});
     return plan;
 }
-std::string encode_plan(const DownloadPlan& plan) {
+namespace {
+enum class Encoding { persistence, diagnostic };
+std::string encode(const DownloadPlan& plan, Encoding mode) {
     const auto check=validate_plan(plan);
     if(!check) throw StorageError({check.error,"validate",0,{}});
     if(plan.resources.size()>max_resources) throw StorageError({L"资源数超过 10000 上限。","encode",0,{}});
     std::string out="{\n\"schemaVersion\":1,";
     property(out,"planId",plan.planId);out+=",\n\"source\":{";
     property(out,"provider",plan.source.provider);out+=',';property(out,"captureId",plan.source.captureId);out+=',';
-    property(out,"shareUrl",plan.source.shareUrl);out+=',';property(out,"adapterVersion",plan.source.adapterVersion);out+="},\n";
+    if(plan.source.provider=="remy3d")
+        property(out,"shareUrl",mode==Encoding::persistence ? protect_share_url(plan) : "[redacted]");
+    else property(out,"shareUrl",plan.source.shareUrl);
+    out+=',';property(out,"adapterVersion",plan.source.adapterVersion);out+="},\n";
     property(out,"outputDirectory",plan.outputDirectory);out+=",\n\"resources\":[";
     bool first=true;
     for(const auto& resource:plan.resources) {
@@ -221,4 +297,7 @@ std::string encode_plan(const DownloadPlan& plan) {
     if(out.size()>max_plan_bytes) throw StorageError({L"计划超过 8 MiB 写入上限。","encode",0,{}});
     return out;
 }
+}
+std::string encode_plan(const DownloadPlan& plan) { return encode(plan, Encoding::persistence); }
+std::string encode_redacted_plan(const DownloadPlan& plan) { return encode(plan, Encoding::diagnostic); }
 } // namespace gsdl::storage

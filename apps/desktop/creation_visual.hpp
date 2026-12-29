@@ -62,7 +62,9 @@ inline Layout render(Frame &f,tx::Rasterizer &metrics,const Model &m) {
   const auto selected=std::count_if(m.files.begin(),m.files.end(),[](auto &file){return file.checked;});
   const auto submitText=m.busy?L"正在解析…":m.files.empty()?L"开始下载":L"开始下载 ("+std::to_wstring(selected)+L")";
   ux::button(f,metrics,l.parts[submit],submitText,ux::ButtonRole::primary,state(submit,m.submitEnabled));
-  const auto content=m.files.empty()?L"下载内容 · 默认主模型和相机数据":m.selectionSummary.empty()?L"下载内容 · 已选 "+std::to_wstring(selected)+L" / "+std::to_wstring(m.files.size()):L"下载内容 · "+m.selectionSummary;
+  auto content=m.files.empty()?L"下载内容 · 解析后可选":m.selectionSummary.empty()?L"下载内容 · 已选 "+std::to_wstring(selected)+L" / "+std::to_wstring(m.files.size()):L"下载内容 · "+m.selectionSummary;
+  if(m.expanded && l.visible<m.files.size())
+    content=L"下载内容 · 已选 "+std::to_wstring(selected)+L" / "+std::to_wstring(m.files.size())+L" · 滚轮或 Tab 查看更多";
   ux::button(f,metrics,l.parts[disclosure],content,ux::ButtonRole::disclosure,state(disclosure),m.expanded?ux::Icon::chevron_down:ux::Icon::chevron_right);
   for(std::size_t i=l.first;i<l.first+l.visible;++i) {
     const auto r=l.file(i);const auto &file=m.files[i];
@@ -79,7 +81,7 @@ inline Layout render(Frame &f,tx::Rasterizer &metrics,const Model &m) {
     f.boxes.push_back({r,m.focus==key?c::fieldFocus:c::fieldBorder,c::fieldRadius});
     f.boxes.push_back({{r.left+c::borderWidth,r.top+c::borderWidth,r.right-c::borderWidth,r.bottom-c::borderWidth},c::fieldFill,c::fieldInnerRadius});
     const auto value=key==link?m.linkText:m.directoryText;
-    ux::label(f,metrics,{r.left+c::fieldTextInset,r.top,r.right-c::fieldTextInset,r.bottom},value.empty()?L"粘贴影石 3D 时光舱公开分享链接":value,c::bodySize,value.empty()?c::placeholderForeground:c::foreground);
+    ux::label(f,metrics,{r.left+c::fieldTextInset,r.top,r.right-c::fieldTextInset,r.bottom},value.empty()?L"粘贴影石 3D 时光舱或 Remy3D 公开分享链接":value,c::bodySize,value.empty()?c::placeholderForeground:c::foreground);
   }
   return l;
 }

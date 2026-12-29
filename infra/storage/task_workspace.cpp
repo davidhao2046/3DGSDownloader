@@ -127,26 +127,26 @@ bool boolean(const Json &value) {
   if(const auto result=std::get_if<bool>(&value.data))return *result;
   bad(L"任务记录中的下载偏好必须是布尔值。");
 }
-void encode_preferences(std::string &out,const SelectionPreferences &preferences) {
-  if(preferences.choices.size()>selection_preference_keys.size() ||
+void encode_preferences(std::string &out,const SelectionPreferences &preferences,PreferenceKeys keys) {
+  if(preferences.choices.size()>keys.size() ||
       (!preferences.remembered && !preferences.choices.empty()))bad();
   out += preferences.remembered?"{\"remembered\":true,\"choices\":{":"{\"remembered\":false,\"choices\":{";
   bool first=true;
   for(const auto &[key,included]:preferences.choices) {
-    if(!valid_selection_preference_key(key))bad(L"任务记录含有未知下载偏好类别。");
+    if(!valid_selection_preference_key(key,keys))bad(L"任务记录含有未知下载偏好类别。");
     if(!first)out+=',';
     first=false;quote(out,key);out+=included?":true":":false";
   }
   out+="}}";
 }
-SelectionPreferences decode_preferences(const Json &value) {
+SelectionPreferences decode_preferences(const Json &value,PreferenceKeys keys) {
   object(value,{"remembered","choices"});
   SelectionPreferences preferences;
   preferences.remembered=boolean(value.at("remembered"));
   const auto choices=std::get_if<Json::Object>(&value.at("choices").data);
-  if(!choices || choices->size()>selection_preference_keys.size())bad();
+  if(!choices || choices->size()>keys.size())bad();
   for(const auto &[key,selected]:*choices) {
-    if(!valid_selection_preference_key(key))bad(L"任务记录含有未知下载偏好类别。");
+    if(!valid_selection_preference_key(key,keys))bad(L"任务记录含有未知下载偏好类别。");
     preferences.choices.emplace(key,boolean(selected));
   }
   if(!preferences.remembered && !preferences.choices.empty())bad();
@@ -201,7 +201,7 @@ TaskState read_state(std::string_view text) {
   bad(L"任务记录包含未知状态；不会自动转换或启动下载。");
 }
 void encode_report(std::string &out, const transfer::Report &report) {
-  if (report.files.size() > 4096)
+  if (report.files.size() > 4096 || report.skippedIds.size() > 4096)
     bad();
   check_path(report.receiptPath.native());
   out += '{';
@@ -232,10 +232,22 @@ void encode_report(std::string &out, const transfer::Report &report) {
     prop(out, "expectedMd5", file.expectedMd5);
     out += '}';
   }
+  out += "],\"skippedIds\":[";
+  std::set<std::string_view> skipped;
+  for (const auto &id : report.skippedIds) {
+    if (!valid_id(id) || !skipped.insert(id).second)
+      bad();
+    if (skipped.size() > 1)
+      out += ',';
+    quote(out, id);
+  }
   out += "]}";
 }
-transfer::Report decode_report(const Json &value) {
-  object(value, {"receiptPath", "warning", "files"});
+transfer::Report decode_report(const Json &value, bool hasSkippedIds) {
+  if (hasSkippedIds)
+    object(value, {"receiptPath", "warning", "files", "skippedIds"});
+  else
+    object(value, {"receiptPath", "warning", "files"});
   transfer::Report report;
   report.receiptPath = net::wide(value.at("receiptPath").text());
   report.warning = safe_message(net::wide(value.at("warning").text()));
@@ -248,6 +260,13 @@ transfer::Report decode_report(const Json &value) {
                             net::wide(v.at("path").text()),
                             number(v.at("bytes")), v.at("md5").text(),
                             v.at("sha256").text(), v.at("expectedMd5").text()});
+  }
+  if (hasSkippedIds) {
+    const auto &ids = value.at("skippedIds").array();
+    if (ids.size() > 4096)
+      bad();
+    for (const auto &id : ids)
+      report.skippedIds.push_back(id.text());
   }
   std::string validated;
   encode_report(validated, report);
@@ -317,12 +336,14 @@ std::string encode_workspace(const WorkspaceSnapshot &snapshot) {
       bad(L"任务列表超过 256 条保存上限。");
     check_directory(snapshot.lastDirectory);
     check_directory(snapshot.lastUsedBaseDirectory);
-    std::string out = "{\"schemaVersion\":3,";
+    std::string out = "{\"schemaVersion\":4,";
     prop(out, "lastDirectory", snapshot.lastDirectory);
     out+=',';
     prop(out,"lastUsedBaseDirectory",snapshot.lastUsedBaseDirectory);
     out+=",\"selectionPreferences\":";
-    encode_preferences(out,snapshot.selectionPreferences);
+    encode_preferences(out,snapshot.selectionPreferences,selection_preference_keys);
+    out+=",\"remySelectionPreferences\":";
+    encode_preferences(out,snapshot.remySelectionPreferences,remy_selection_preference_keys);
     out += ",\"recentDirectories\":[";
     if(snapshot.recentDirectories.size()>8) bad();
     for(std::size_t i=0;i<snapshot.recentDirectories.size();++i) {
@@ -372,25 +393,30 @@ WorkspaceData decode_workspace(std::string_view bytes) {
     if (bytes.size() > max_workspace_bytes)
       bad();
     auto root = net::json::Parser(bytes).parse();
+    const bool v4=root.at("schemaVersion").number("4");
     const bool v3=root.at("schemaVersion").number("3");
     const bool v2=root.at("schemaVersion").number("2");
     const bool v1=root.at("schemaVersion").number("1");
-    if (!v3 && !v2 && !v1)
+    if (!v4 && !v3 && !v2 && !v1)
       bad(L"任务记录版本不受支持；原文件保持不变。");
-    if(v3)object(root,{"schemaVersion","lastDirectory","lastUsedBaseDirectory","selectionPreferences","recentDirectories","tasks"});
+    if(v4)object(root,{"schemaVersion","lastDirectory","lastUsedBaseDirectory","selectionPreferences","remySelectionPreferences","recentDirectories","tasks"});
+    else if(v3)object(root,{"schemaVersion","lastDirectory","lastUsedBaseDirectory","selectionPreferences","recentDirectories","tasks"});
     else if(v2) object(root, {"schemaVersion", "lastDirectory", "recentDirectories", "tasks"});
     else object(root, {"schemaVersion", "lastDirectory", "tasks"});
     WorkspaceData result;
     result.lastDirectory = net::wide(root.at("lastDirectory").text());
     check_directory(result.lastDirectory);
-    if(v3) {
+    if(v3 || v4) {
       result.lastUsedBaseDirectory=net::wide(root.at("lastUsedBaseDirectory").text());
       check_directory(result.lastUsedBaseDirectory);
-      result.selectionPreferences=decode_preferences(root.at("selectionPreferences"));
+      result.selectionPreferences=decode_preferences(root.at("selectionPreferences"),selection_preference_keys);
     }
+    // v3 only supported Insta360. Never reuse its choices for a Remy3D share.
+    if(v4)
+      result.remySelectionPreferences=decode_preferences(root.at("remySelectionPreferences"),remy_selection_preference_keys);
     // Older recent-directory lists include abandoned chooser drafts. They must
     // not be reinterpreted as a confirmed last-used download destination.
-    if(v2 || v3) {
+    if(!v1) {
       const auto &recent=root.at("recentDirectories").array();
       if(recent.size()>8) bad();
       for(const auto &value:recent) { auto path=net::wide(value.text()); check_directory(path); result.recentDirectories.push_back(std::move(path)); }
@@ -412,7 +438,7 @@ WorkspaceData decode_workspace(std::string_view bytes) {
       std::string plan;
       render_json(plan, v.at("plan"));
       task.plan = decode_plan(plan);
-      task.report = decode_report(v.at("report"));
+      task.report = decode_report(v.at("report"),v4);
       result.tasks.push_back(std::move(task));
     }
     return result;

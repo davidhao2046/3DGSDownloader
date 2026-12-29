@@ -15,6 +15,7 @@ struct WorkspaceSnapshot {
   std::vector<std::wstring> recentDirectories;
   std::wstring lastUsedBaseDirectory;
   SelectionPreferences selectionPreferences;
+  SelectionPreferences remySelectionPreferences;
 };
 struct WorkspaceData {
   std::wstring lastDirectory;
@@ -22,6 +23,7 @@ struct WorkspaceData {
   std::vector<std::wstring> recentDirectories;
   std::wstring lastUsedBaseDirectory;
   SelectionPreferences selectionPreferences;
+  SelectionPreferences remySelectionPreferences;
 };
 std::string encode_workspace(const WorkspaceSnapshot &);
 WorkspaceData decode_workspace(std::string_view);

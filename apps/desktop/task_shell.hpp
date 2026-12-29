@@ -37,22 +37,27 @@ inline void App::show_list() {
   publish();
 }
 inline void App::new_task(bool paste) {
+  auto clipboard = read_clipboard();
+  gsdl::Source source;
+  if (!paste && !gsdl::canonical_share_url(clipboard, source))
+    clipboard.clear();
+  begin_creation(std::move(clipboard));
+}
+inline void App::begin_creation(std::wstring link) {
   if (!commit_focus())
     return;
   modalReturnFocus=focus;
   leave_editor();
-  newLink.clear();
+  newLink = std::move(link);
   newDirectory = lastUsedBaseDirectory.empty()?lastDirectory:lastUsedBaseDirectory;
-  auto clipboard = read_clipboard();
-  gsdl::Source source;
-  if (paste || gsdl::canonical_share_url(clipboard, source))
-    newLink = clipboard;
   creationPlan.replaceLoaded(gsdl::make_empty_plan(),{});
   creationExpanded = false;
   creationFirstFile = 0;
+  creationSkipped = 0;
+  creationError.clear();
   screen = Screen::create;
   status =
-      L"一个链接创建一条任务；首次选择主模型和相机数据，以后沿用上次下载选择";
+      L"每条链接创建一个任务，分别记住两个平台的下载选择";
   for (auto &e : editors)
     e.cancel();
   layout();
@@ -95,7 +100,7 @@ inline void App::create_task(bool start) {
   }
   remember_directory(newDirectory);
   lastUsedBaseDirectory=newDirectory;
-  gsdl::remember_selection_preferences(selectionPreferences,creationPlan.snapshot()->plan.resources);
+  gsdl::remember_selection_preferences(preferences_for(source),creationPlan.snapshot()->plan.resources,source.provider);
   selectedTask = id;
   selection.clear();
   completedFiles.clear();
@@ -189,13 +194,14 @@ inline taskui::TaskListVisualModel App::list_model() const {
     auto p = e->plans.snapshot();
     taskui::TaskListVisualRow r;
     auto capture = p->plan.source.captureId;
+    const bool remy=p->plan.source.provider=="remy3d";
     r.title = p->plan.internalFixture
                   ? L"内部样本"
-                  : L"影石 3D 时光舱 · " +
+                  : (remy ? L"Remy3D · " : L"影石 3D 时光舱 · ") +
                         std::wstring(capture.begin(), capture.end());
     r.fullTitle=r.title;
     if(!p->plan.internalFixture && capture.size()>12)
-      r.title=L"影石时光舱 · "+std::wstring(capture.begin(),capture.begin()+8)+L"…"+std::wstring(capture.end()-4,capture.end());
+      r.title=(remy?L"Remy3D · ":L"影石时光舱 · ")+std::wstring(capture.begin(),capture.begin()+8)+L"…"+std::wstring(capture.end()-4,capture.end());
     r.directory = p->plan.outputDirectory;
     r.revealEnabled=can_reveal(e.get());
     r.status = gsdl::task_state_label(e->state);
@@ -213,12 +219,14 @@ inline taskui::TaskListVisualModel App::list_model() const {
       for (auto &file : e->report.files)
         total += file.bytes;
       r.progressText = std::to_wstring(e->report.files.size()) + L" 个文件 · " +
-                       task_bytes(total) + L" · 已校验";
+                       task_bytes(total) + (remy ? L" · 已保存" : L" · 已校验");
+      if(!e->report.skippedIds.empty())
+        r.progressText+=L" · 已跳过 "+std::to_wstring(e->report.skippedIds.size())+L" 个不可用文件";
       r.fraction = 1.;
     } else if (e->state == gsdl::TaskState::Downloading ||
                e->state == gsdl::TaskState::Cancelling) {
       r.progressText =
-          L"核对/下载第 " + std::to_wstring(std::min(e->progress.completedFiles + 1, e->progress.fileCount)) +
+          L"核对/下载第 " + std::to_wstring(std::min(e->progress.completedFiles + e->progress.skippedFiles + 1, e->progress.fileCount)) +
           L"/" + std::to_wstring(e->progress.fileCount) + L" 个 · " + e->progress.resourceName + L" · " +
           e->progress.stage + L" · " + task_bytes(e->progress.bytes);
       if (e->progress.total && *e->progress.total) {
@@ -252,8 +260,11 @@ inline taskui::TaskListVisualModel App::list_model() const {
         return receipt.resourceId == resource.id && receipt.path == fs::path(p->plan.outputDirectory)/resource.outputName;
       });
       const bool done = saved_resource(*owner,resource);
+      const auto &skipped=owner->report.skippedIds;
       std::wstring state = done ? L"已下载 · 校验通过" : found != owner->report.files.end() ?
         (found->localState==gsdl::transfer::LocalState::missing?L"本地缺失 · 可重新下载":L"文件有变化或无法核对 · 不会覆盖") : L"未下载";
+      if(done && found!=owner->report.files.end() && found->expectedMd5.empty()) state=L"已下载 · 已记录哈希";
+      if(!done && std::find(skipped.begin(),skipped.end(),resource.id)!=skipped.end()) state=L"来源不可用 · 已跳过";
       if(owner->progress.resourceName==resource.outputName && locked) state=owner->progress.stage;
       m.files.push_back({std::wstring(done?L"✓ ":resource.included?L"☑ ":L"☐ ")+resource.outputName+L"    ·    "+state, !locked && !done, done});
       auto &file=m.files.back();file.name=resource.outputName;
@@ -365,7 +376,7 @@ inline void App::publish_shell() {
     f->dirty = plans().dirty();
     f->undoCount = plans().undo_count();
     f->redoCount = plans().redo_count();
-    f->link = f->plan->plan.source.shareUrl;
+    if(f->plan->plan.source.provider!="remy3d") f->link = f->plan->plan.source.shareUrl;
     f->output = f->plan->plan.outputDirectory;
   }
   auto m = list_model();
@@ -442,8 +453,10 @@ inline void App::persist_workspace() {
   };
   part(utf8(lastDirectory));
   part(utf8(lastUsedBaseDirectory));
-  key << ':' << selectionPreferences.remembered;
-  for(const auto &[kind,included]:selectionPreferences.choices) {part(kind);key << ':' << included;}
+  for(const auto *preferences:{&selectionPreferences,&remySelectionPreferences}) {
+    key << '|' << preferences->remembered;
+    for(const auto &[kind,included]:preferences->choices) {part(kind);key << ':' << included;}
+  }
   for(const auto &p:recentDirectories) part(utf8(p));
   part(utf8(workspacePath.wstring()));
   for (auto &e : taskList.entries()) {
@@ -454,6 +467,7 @@ inline void App::persist_workspace() {
     part(utf8(e->error));
     part(utf8(e->report.receiptPath.wstring()));
     part(utf8(e->report.warning));
+    for(const auto &id:e->report.skippedIds) part(id);
     for (const auto &file : e->report.files) {
       part(file.resourceId);
       part(utf8(file.path.wstring()));
@@ -476,7 +490,7 @@ inline void App::persist_workspace() {
   workspaceSaving = workspaceIo->submit(
       st::WorkspaceSave{workspaceGeneration,
                         workspacePath,
-                        {lastDirectory, taskList.exportSnapshot(),recentDirectories,lastUsedBaseDirectory,selectionPreferences}});
+                        {lastDirectory, taskList.exportSnapshot(),recentDirectories,lastUsedBaseDirectory,selectionPreferences,remySelectionPreferences}});
   if (workspaceSaving) {
     workspaceInFlightGeneration = workspaceGeneration;
     workspaceFailed = false;
@@ -505,6 +519,7 @@ inline void App::on_workspace() {
           recentDirectories = result.data->recentDirectories;
           lastUsedBaseDirectory=result.data->lastUsedBaseDirectory;
           selectionPreferences=result.data->selectionPreferences;
+          remySelectionPreferences=result.data->remySelectionPreferences;
           selectedTask.clear();
           expandedTaskId.clear();expansionAnchor.reset();
           selection.clear();
@@ -566,7 +581,7 @@ inline void App::on_workspace() {
         workspaceSaving = workspaceIo->submit(
             st::WorkspaceSave{workspaceGeneration,
                               workspacePath,
-                              {lastDirectory, taskList.exportSnapshot(),recentDirectories,lastUsedBaseDirectory,selectionPreferences}});
+                              {lastDirectory, taskList.exportSnapshot(),recentDirectories,lastUsedBaseDirectory,selectionPreferences,remySelectionPreferences}});
         if (workspaceSaving) {
           workspaceInFlightGeneration = workspaceGeneration;
           workspaceFailed = false;
@@ -599,22 +614,36 @@ inline creationui::Model App::creation_model() const {
   m.busy=creationWorker && creationWorker->view().busy;
   m.submitEnabled=enabled(CreateDownload);m.renderFields=false;
   const auto p=creationPlan.snapshot();
+  const bool remy=p->plan.source.provider=="remy3d";
+  const auto &preferences=remy?remySelectionPreferences:selectionPreferences;
   std::size_t selectedCount{};
   for(const auto &r:p->plan.resources) {
-    m.files.push_back({r.outputName,r.expectedBytes?task_bytes(*r.expectedBytes):L"大小待确认",r.included});
+    const auto key=gsdl::resource_preference_key(r);
+    const std::wstring name=key=="primaryModel"?(remy?L"SOG 模型":L"主模型"):
+        key=="cameraData"?L"相机数据":key=="initialView"?L"初始视角":
+        key=="displayVideo"?L"展示视频":key=="localVideo"?L"场景视频":
+        key=="audio"?L"音频":key=="cover"?L"封面":key=="splatModel"?L"SPLAT 模型":
+        key=="pointCloud"?L"点云":key=="transforms"?L"变换数据":
+        key=="voxelArchive"?L"体素包":key=="effectVideo1"?L"效果视频 1":
+        key=="effectVideo2"?L"效果视频 2":r.displayName;
+    m.files.push_back({remy?name+L"  ·  "+r.outputName:r.outputName,r.expectedBytes?task_bytes(*r.expectedBytes):L"大小待确认",r.included});
     if(r.included) {
-      const auto key=gsdl::resource_preference_key(r);
-      const auto name=key=="primaryModel"?L"主模型":key=="cameraData"?L"相机数据":key=="voxelArchive"?L"体素包":key=="effectVideo1"?L"效果视频 1":key=="effectVideo2"?L"效果视频 2":r.displayName;
       if(selectedCount++)m.selectionSummary+=L"、";
       m.selectionSummary+=name;
     }
   }
-  if(!p->plan.resources.empty())m.selectionSummary=selectedCount?m.selectionSummary+L" · "+std::to_wstring(selectedCount)+L" 个文件":L"未选择文件";
+  if(selectedCount>3) m.selectionSummary=L"已选 "+std::to_wstring(selectedCount)+L" / "+std::to_wstring(m.files.size())+L" 个文件";
+  else if(!p->plan.resources.empty())m.selectionSummary=selectedCount?m.selectionSummary+L" · "+std::to_wstring(selectedCount)+L" 个文件":L"未选择文件";
   const auto destination=creation_output();
   m.preview=newLink.empty()?L"每条任务自动建立独立子文件夹，原文件不会覆盖。":L"子文件夹："+destination.filename().wstring();
-  m.hint=m.busy?L"正在解析公开链接…":m.files.empty()?L"粘贴公开分享链接，无需登录。":L"已找到 "+std::to_wstring(m.files.size())+L" 个原文件，可在下方选择下载内容。";
-  if(!m.busy && !m.files.empty())m.hint=selectedCount?(selectionPreferences.remembered?L"已沿用上次下载选择，可在下方调整。":L"默认选择主模型和相机数据，可在下方调整。"):(selectionPreferences.remembered?L"当前没有选中文件；上次选择可能不在此分享中，请选择下载内容。":L"请至少选择一个文件后开始下载。");
-  if(creationWorker && !m.busy && !creationWorker->view().error.empty()) {m.hint=creationWorker->view().error;m.error=true;}
+  m.hint=m.busy?L"正在解析公开链接…":L"粘贴公开分享链接，无需登录。";
+  if(!m.busy && !m.files.empty()) {
+    m.hint=remy?L"Remy3D":L"影石 3D 时光舱";
+    if(creationSkipped) m.hint+=L" · 已跳过 "+std::to_wstring(creationSkipped)+L" 个不可用文件";
+    m.hint+=!selectedCount?L" · 请展开下载内容，至少选择一个文件":
+        preferences.remembered?L" · 已沿用上次下载选择":L" · 可展开下载内容调整选择";
+  }
+  if(!m.busy && !creationError.empty()) {m.hint=creationError;m.error=true;}
   gsdl::Source parsed;
   if(!newLink.empty()) if(auto result=gsdl::canonical_share_url(newLink,parsed);!result) {m.hint=result.error;m.error=true;}
   if(text_focus() && editors[focus].invalid()) {m.hint=status;m.error=true;}
@@ -703,7 +732,7 @@ inline void App::publish_create() {
       f->composing = e.composing();
     } else
       scroll[id] = 0;
-    std::wstring placeholder = id == Link ? L"粘贴影石 3D 时光舱公开分享链接"
+    std::wstring placeholder = id == Link ? L"粘贴影石 3D 时光舱或 Remy3D 公开分享链接"
                                : id == Directory ? L"例如 D:\\我的时光舱"
                                                  : L"选择资源后编辑";
     text(value.empty() ? placeholder : value,
@@ -743,18 +772,28 @@ inline void App::publish_create() {
 
 inline void App::resolve_creation() {
   if(screen != Screen::create || closing) return;
-  if(newLink.empty()) { status=L"粘贴公开分享链接后解析"; return; }
   auto edited=creationPlan.edit("source.shareUrl",{},newLink);
   if(!edited) { status=edited.error; return; }
+  creationError.clear();
+  if(edited.changed) {creationFirstFile=0;creationSkipped=0;}
+  if(newLink.empty()) {
+    if(creationWorker && creationWorker->view().busy) creationWorker->cancel();
+    status=L"粘贴公开分享链接后解析";
+    return;
+  }
   if(!creationWorker) {
     creationStopped=false;
     const auto window=hwnd;
     creationWorker=std::make_unique<gsdl::transfer::Service>([window]{PostMessageW(window,WM_APP+11,0,0);},[window]{PostMessageW(window,WM_APP+12,0,0);});
   }
-  if(creationWorker->view().busy) { creationWorker->cancel(); return; }
+  if(creationWorker->view().busy) {
+    if(edited.changed) creationWorker->cancel();
+    return;
+  }
   if(!creationPlan.snapshot()->plan.resources.empty()) return;
   auto r=creationWorker->resolve(creationPlan.snapshot());
   status=r?L"正在解析公开链接…":r.error;
+  if(!r) creationError=r.error;
 }
 inline void App::on_creation() {
   if(!creationWorker) return;
@@ -763,15 +802,18 @@ inline void App::on_creation() {
       auto p=creationPlan.snapshot();
       gsdl::Source visible;
       const auto visibleText=focus==Link && editors[Link].active()?editors[Link].draft():newLink;
-      if(!gsdl::canonical_share_url(visibleText,visible) || visible.shareUrl!=c->request->plan.source.shareUrl) {publish();return;}
+      if(!gsdl::canonical_share_url(visibleText,visible) || visible.shareUrl!=p->plan.source.shareUrl) {publish();return;}
       if(c->request->sessionId==p->sessionId && c->request->revision==p->revision && c->resolved) {
         std::vector<gsdl::Resource> rows;
         for(const auto &r:c->resolved->resources) rows.push_back(r.descriptor);
-        gsdl::apply_selection_preferences(rows,selectionPreferences);
-        auto ok=creationPlan.acceptResolved(c->request,std::move(rows),gsdl::sources::adapter_version);
+        const auto &source=c->request->plan.source;
+        gsdl::apply_selection_preferences(rows,preferences_for(source),source.provider);
+        auto ok=creationPlan.acceptResolved(c->request,std::move(rows),gsdl::sources::adapter_version_for(source));
+        creationError=ok?L"":ok.error;
+        if(ok) creationSkipped=c->resolved->skipped.size();
         status=ok?L"资源已就绪；可展开下载内容选择文件":ok.error;
       } else if(c->request->sessionId!=p->sessionId || c->request->revision!=p->revision) resolve_creation();
-      else status=c->view.error;
+      else creationError=status=c->view.error;
     }
   }
   publish();
@@ -785,7 +827,7 @@ inline void App::remember_directory(std::wstring path) {
 inline fs::path App::creation_output() const {
   gsdl::Source source;
   if(!gsdl::canonical_share_url(newLink,source)) return fs::path(newDirectory);
-  const auto base=fs::path(newDirectory)/(L"时光舱_"+std::wstring(source.captureId.begin(),source.captureId.end()));
+  const auto base=fs::path(newDirectory)/((source.provider=="remy3d"?L"Remy3D_":L"时光舱_")+std::wstring(source.captureId.begin(),source.captureId.end()));
   auto output=base;
   unsigned suffix=1;
   while(std::any_of(taskList.entries().begin(),taskList.entries().end(),[&](const auto &e){return _wcsicmp(e->plans.snapshot()->plan.outputDirectory.c_str(),output.c_str())==0;})) output=base.wstring()+L"_"+std::to_wstring(++suffix);

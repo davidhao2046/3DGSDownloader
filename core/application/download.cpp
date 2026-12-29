@@ -117,7 +117,7 @@ std::wstring random_name() {
 FileReceipt one(const Resource &resource, const sources::RemoteResource &remote,
                 const std::filesystem::path &directory, net::Http &http,
                 CancelGate &gate, Progress &progress,
-                const NotifyProgress &notify, bool last) {
+                const NotifyProgress &notify, bool last, net::Route route) {
   auto target = directory / resource.outputName;
   Temporary temporary{directory / random_name()};
   const auto targetName = native(target);
@@ -137,16 +137,17 @@ FileReceipt one(const Resource &resource, const sources::RemoteResource &remote,
     Hash md5(BCRYPT_MD5_ALGORITHM), sha(BCRYPT_SHA256_ALGORITHM);
     std::uint64_t bytes{};
     std::optional<std::uint64_t> responseLength;
+    auto expected = remote.descriptor.expectedBytes;
+    if (!expected && route == net::Route::remy_asset)
+      expected = resource.expectedBytes;
     http.get(
-        remote.signedUrl, net::Route::asset, false,
+        remote.signedUrl, route, false,
         [&](const net::Headers &h) {
           net::require_ok(h);
           responseLength = h.length;
-          if (h.length && remote.descriptor.expectedBytes &&
-              h.length != remote.descriptor.expectedBytes)
+          if (h.length && expected && h.length != expected)
             throw net::Error(L"文件长度已改变，请重新解析来源");
-          progress.total =
-              h.length ? h.length : remote.descriptor.expectedBytes;
+          progress.total = h.length ? h.length : expected;
           return true;
         },
         [&](auto chunk) {
@@ -155,8 +156,7 @@ FileReceipt one(const Resource &resource, const sources::RemoteResource &remote,
             throw net::Error(L"文件超过可处理长度");
           bytes += chunk.size();
           if ((responseLength && bytes > *responseLength) ||
-              (remote.descriptor.expectedBytes &&
-               bytes > *remote.descriptor.expectedBytes))
+              (expected && bytes > *expected))
             throw net::Error(L"接收到的数据超过声明长度；未发布文件");
           std::size_t offset{};
           while (offset < chunk.size()) {
@@ -178,9 +178,9 @@ FileReceipt one(const Resource &resource, const sources::RemoteResource &remote,
     gate.check();
     progress.stage = L"正在校验";
     notify(progress);
-    if ((responseLength && bytes != *responseLength) ||
-        (remote.descriptor.expectedBytes &&
-         bytes != *remote.descriptor.expectedBytes))
+    if ((route == net::Route::remy_asset && !bytes) ||
+        (responseLength && bytes != *responseLength) ||
+        (expected && bytes != *expected))
       throw net::Error(L"资源传输不完整；临时文件未发布", 0, 0, true);
     auto digest = md5.finish(), sha256 = sha.finish();
     if (!remote.md5.empty() && digest != remote.md5)
@@ -234,9 +234,12 @@ LocalState check_local(const FileReceipt &receipt) noexcept {
 bool compatible(Snapshot s, const sources::ResolvedSource &source) {
   if (!s || !source.request || s->sessionId != source.request->sessionId ||
       s->plan.planId != source.request->plan.planId ||
+      s->plan.source.provider != source.request->plan.source.provider ||
       s->plan.source.shareUrl != source.request->plan.source.shareUrl ||
       s->plan.internalFixture)
     return false;
+  if (s->plan.source.provider == "remy3d")
+    return !s->plan.resources.empty() && !source.resources.empty();
   for (const auto &r : s->plan.resources)
     if (r.included &&
         std::none_of(source.resources.begin(), source.resources.end(),
@@ -262,6 +265,7 @@ void download(Snapshot s, const sources::ResolvedSource &source,
   report.files.reserve(selected.size());
   gate.check();
   std::filesystem::path directory(s->plan.outputDirectory);
+  directory.make_preferred();
   std::error_code ec;
   std::filesystem::create_directories(directory, ec);
   if (ec)
@@ -289,6 +293,14 @@ void download(Snapshot s, const sources::ResolvedSource &source,
   bool refreshed{};
   Progress progress;
   progress.fileCount = selected.size();
+  const bool remy = s->plan.source.provider == "remy3d";
+  auto skip = [&](const Resource &r) {
+    gate.check();
+    report.skippedIds.push_back(r.id);
+    ++progress.skippedFiles;
+    progress.stage = L"来源文件不可用，已跳过";
+    notify(progress);
+  };
   for (const auto &resource : selected) {
     gate.check();
     progress.bytes = 0;
@@ -302,8 +314,16 @@ void download(Snapshot s, const sources::ResolvedSource &source,
       auto remote = std::find_if(
           active.resources.begin(), active.resources.end(),
           [&](const auto &x) { return x.descriptor.id == resource.id; });
-      if (remote == active.resources.end())
+      if (remote == active.resources.end()) {
+        if (remy) {
+          skip(resource);
+          break;
+        }
         throw net::Error(L"资源版本已改变，请重新解析并确认下载选择");
+      }
+      if (remy && resource.expectedBytes && remote->descriptor.expectedBytes &&
+          resource.expectedBytes != remote->descriptor.expectedBytes)
+        throw net::Error(L"所选文件大小已改变，未覆盖原文件，请重新创建任务");
       try {
         std::optional<FileReceipt> reused;
         auto target = directory / resource.outputName;
@@ -343,7 +363,8 @@ void download(Snapshot s, const sources::ResolvedSource &source,
         }
         auto receipt = reused ? *reused :
             one(resource, *remote, directory, http, gate, progress, notify,
-                progress.completedFiles + 1 == selected.size());
+                progress.completedFiles + progress.skippedFiles + 1 == selected.size(),
+                remy ? net::Route::remy_asset : net::Route::asset);
         if (receipt.expectedMd5.empty())
           report.warning =
               L"部分资源未提供来源 MD5；仅核对可知长度并记录本地哈希";
@@ -355,6 +376,10 @@ void download(Snapshot s, const sources::ResolvedSource &source,
         break;
       } catch (const net::Error &e) {
         gate.check();
+        if (remy && (e.status == 404 || e.status == 410)) {
+          skip(resource);
+          break;
+        }
         if ((e.status == 401 || e.status == 403) && !refreshed) {
           refreshed = true;
           progress.stage = L"刷新公开资源地址";
@@ -370,6 +395,12 @@ void download(Snapshot s, const sources::ResolvedSource &source,
         progress.bytes = 0;
       }
     }
+  }
+  if (!report.skippedIds.empty()) {
+    if (report.files.empty())
+      throw net::Error(L"所选文件均已不可用，未写入文件。请重新解析并选择其他资源");
+    report.warning = L"已跳过 " + std::to_wstring(report.skippedIds.size()) +
+                     L" 个不可用文件。" + report.warning;
   }
 }
 } // namespace gsdl::transfer

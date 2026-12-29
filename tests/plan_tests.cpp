@@ -28,6 +28,73 @@ void validation(){
     CHECK(!gsdl::canonical_share_url(L"http://app.insta360.com/3dspace/detail/GS3Dx",source));CHECK(!gsdl::canonical_share_url(L"https://app.insta360.com.attacker.test/3dspace/detail/GS3Dx",source));
     auto real=gsdl::make_empty_plan();real.source=source;CHECK(gsdl::validate_plan(real));real.source.shareUrl+=L"?signature=bad";CHECK(!gsdl::validate_plan(real));
 }
+void remy_sources() {
+    // Synthetic JSON starts with {"serialize":"0123456789abcdef0123456789abcdef".
+    // The final characters below complete the Base64URL token and JSON object.
+    const std::wstring prefix = L"https://www.remy3d.cn/share/";
+    const std::wstring id = L"eyJzZXJpYWxpemUiOiIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2Rl";
+    const auto suffix = L"." + std::wstring(64, L'a');
+    const auto url = prefix + id + L"ZiIsInNoYXJlTG9jYWwiOnRydWUsInNoYXJlQXVkaW8iOnRydWV9" + suffix;
+    gsdl::Source source;
+    CHECK(gsdl::canonical_share_url(url + L"?track=test#fragment", source));
+    CHECK(source.provider == "remy3d");
+    CHECK(source.captureId == "0123456789abcdef0123456789abcdef");
+    CHECK(source.shareUrl == url);
+    bool local{}, audio{};
+    CHECK(gsdl::remy_share_options(url, local, audio) && local && audio);
+    const auto none = prefix + id + L"ZiJ9" + suffix;
+    CHECK(gsdl::remy_share_options(none, local, audio) && !local && !audio);
+    // Explicit false/true, with and without terminal base64 padding.
+    const auto audioOnly = prefix + id + L"ZiIsInNoYXJlTG9jYWwiOmZhbHNlLCJzaGFyZUF1ZGlvIjp0cnVlfQ";
+    CHECK(gsdl::remy_share_options(audioOnly + suffix, local, audio) && !local && audio);
+    CHECK(gsdl::remy_share_options(audioOnly + L"==" + suffix, local, audio) && !local && audio);
+    // Unknown nested fields, both URL-safe alphabet characters, and non-boolean flags.
+    CHECK(gsdl::remy_share_options(prefix + id +
+          L"ZiIsInNoYXJlTG9jYWwiOjEsInNoYXJlQXVkaW8iOiJ5ZXMiLCJ6IjpbIj8-Pz8_PiIsMC4yNV19" +
+          suffix, local, audio) && !local && !audio);
+    CHECK(gsdl::remy_share_options(prefix + id + L"ZiIsIngiOiJcdWQ4M2NcdWRmMTkifQ" + suffix, local, audio));
+    const auto original = source;
+    for (const auto& bad : {
+        L"http://www.remy3d.cn/share/" + id + L"ZiJ9" + suffix,
+        L"https://www.remy3d.cn.evil.test/share/" + id + L"ZiJ9" + suffix,
+        L"https://www.remy3d.cn@evil.test/share/" + id + L"ZiJ9" + suffix,
+        prefix + id + L"ZiJ9", url + L"/", url + L"0", url.substr(0, url.size() - 1),
+        url.substr(0, url.size() - 1) + L"g", prefix + L"e30" + suffix, prefix + L"-__" + suffix,
+        prefix + id + L"RiJ9" + suffix, // Uppercase hex in serialize.
+        prefix + id + L"ZiIsfQ" + suffix, // Trailing JSON comma.
+        prefix + id + L"ZiIsIngiOiJcdWQ4MDAifQ" + suffix, // Lone surrogate.
+        prefix + id + L"ZiIsInNlcmlhbGl6XHUwMDY1IjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYifQ" + suffix,
+        audioOnly + L"=" + suffix, audioOnly.substr(0, audioOnly.size() - 1) + L"R" + suffix,
+        prefix + std::wstring(4096, L'x') + suffix
+    }) {
+        CHECK(!gsdl::canonical_share_url(bad, source));
+        CHECK(source == original);
+        local = audio = true;
+        CHECK(!gsdl::remy_share_options(bad, local, audio) && !local && !audio);
+    }
+    auto plan = gsdl::make_empty_plan();
+    plan.source = source;
+    plan.resources = gsdl::make_internal_fixture().resources;
+    CHECK(gsdl::validate_plan(plan));
+    gsdl::PlanService service;
+    CHECK(service.replaceLoaded(plan, L""));
+    CHECK(!service.edit("source.shareUrl", "", url + L"#fragment").changed);
+    CHECK(service.edit("source.shareUrl", "", link).changed);
+    CHECK(service.snapshot()->plan.source.provider == "insta360");
+    CHECK(service.snapshot()->plan.resources.empty());
+    CHECK(service.undo() && service.snapshot()->plan == plan);
+    // A changed token for the same capture may change published permissions.
+    CHECK(service.edit("source.shareUrl", "", none).changed);
+    CHECK(service.snapshot()->plan.resources.empty());
+    plan.source.provider = "insta360";
+    CHECK(!gsdl::validate_plan(plan));
+    plan.source = source;
+    plan.source.captureId[0] = 'f';
+    CHECK(!gsdl::validate_plan(plan));
+    plan.source = source;
+    plan.source.shareUrl += L"?discard=me";
+    CHECK(!gsdl::validate_plan(plan));
+}
 void history(){
     gsdl::PlanService service;CHECK(service.newPlan(true));const auto original=service.snapshot();CHECK(!service.dirty());CHECK(service.undo_count()==0);
     CHECK(service.edit("resource.outputName","model",L"第一次.sog").changed);const auto edited=service.snapshot();CHECK(edited->revision==1);CHECK(edited->inputRevision==1);CHECK(edited->sessionId==original->sessionId);CHECK(original->plan.resources[0].outputName==L"中文空间.sog");CHECK(service.undo_count()==1);CHECK(service.dirty());
@@ -67,4 +134,4 @@ void actions_and_tasks(){
     gsdl::WorkspaceStore workspace;workspace.firstResourceRow=100;gsdl::SelectionStore selection;selection.resourceId="model";selection.selectedIds={"model"};selection.clear();CHECK(selection.resourceId.empty()&&selection.selectedIds.empty());
 }
 }
-int main(){try{validation();history();persistence_markers();source_replacement();actions_and_tasks();std::cout<<"plan_tests: "<<checks<<" checks passed\n";return 0;}catch(const std::exception& error){std::cerr<<"plan_tests failed: "<<error.what()<<'\n';return 1;}}
+int main(){try{validation();remy_sources();history();persistence_markers();source_replacement();actions_and_tasks();std::cout<<"plan_tests: "<<checks<<" checks passed\n";return 0;}catch(const std::exception& error){std::cerr<<"plan_tests failed: "<<error.what()<<'\n';return 1;}}

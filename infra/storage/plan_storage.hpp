@@ -39,8 +39,11 @@ enum class PublishMode { create_new, replace_or_create };
 enum class SaveFault { none, before_write, after_write, before_publish };
 struct SaveOptions { PublishMode mode{PublishMode::create_new}; SaveFault fault{}; };
 
+// Persistence may call Windows user-level DPAPI. Run only on an I/O worker or CLI.
 std::string encode_plan(const DownloadPlan&);
 DownloadPlan decode_plan(std::string_view utf8);
+// Diagnostic output omits Remy3D share credentials and cannot reopen such a plan.
+std::string encode_redacted_plan(const DownloadPlan&);
 DownloadPlan read_plan(const std::filesystem::path&);
 void save_plan_atomic(const std::filesystem::path&, const DownloadPlan&, SaveOptions = {});
 

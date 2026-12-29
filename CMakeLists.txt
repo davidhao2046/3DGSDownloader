@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(3DGSDownloader VERSION 0.1.0 LANGUAGES CXX)
+project(3DGSDownloader VERSION 0.2.0 LANGUAGES CXX)
 include(cmake/MsvcUtf8Includes.cmake)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Windows x64 MSVC required")
@@ -15,7 +15,13 @@ target_include_directories(gsdl_domain PUBLIC .)
 add_library(gsdl_application STATIC core/application/plan_service.cpp)
 target_include_directories(gsdl_application PUBLIC .)
 target_link_libraries(gsdl_application PUBLIC gsdl_domain)
-add_library(gsdl_transfer STATIC infra/net/http.cpp adapters/sources/insta360.cpp core/application/download.cpp core/application/transfer_service.cpp)
+add_library(gsdl_transfer STATIC
+  infra/net/http.cpp
+  adapters/sources/resolver.cpp
+  adapters/sources/insta360.cpp
+  adapters/sources/remy3d.cpp
+  core/application/download.cpp
+  core/application/transfer_service.cpp)
 target_include_directories(gsdl_transfer PUBLIC .)
 target_link_libraries(gsdl_transfer PUBLIC gsdl_application winhttp bcrypt)
 add_subdirectory(infra/storage)
@@ -43,6 +49,9 @@ if(BUILD_TESTING)
  add_executable(transfer_tests tests/transfer_tests.cpp)
  target_link_libraries(transfer_tests PRIVATE gsdl_transfer gsdl_storage ws2_32)
  add_test(NAME transfer.source_http_files_cancel COMMAND transfer_tests "${CMAKE_BINARY_DIR}/transfer-test-data")
+ add_executable(remy_download_tests tests/remy_download_tests.cpp)
+ target_link_libraries(remy_download_tests PRIVATE gsdl_transfer)
+ add_test(NAME transfer.remy_selected_files COMMAND remy_download_tests "${CMAKE_BINARY_DIR}/remy-transfer-test-data")
  set_tests_properties(transfer.source_http_files_cancel PROPERTIES TIMEOUT 60)
 endif()
 add_executable(3DGSDownloader WIN32 apps/desktop/main.cpp)

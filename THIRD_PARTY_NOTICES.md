@@ -16,4 +16,4 @@
 
 程序依赖 Microsoft Visual C++ v14 x64 运行库，由用户通过 [Microsoft 官方下载页面](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) 安装；发布包不从开发机复制 Visual Studio 运行库。
 
-影石分享内容不属于本仓库的授权范围；本程序的 MIT 许可证不授予下载内容的版权。3DGSDownloader 是独立项目，与 Insta360 无官方关联。
+影石和 Remy3D 的分享内容不属于本仓库的授权范围。本程序的 MIT 许可证不授予下载内容的版权。3DGSDownloader 是独立项目，与 Insta360 和 Remy3D 无官方关联。

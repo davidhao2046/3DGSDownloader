@@ -22,6 +22,7 @@ $requiredTests = @(
     'plan.model_history_save_contracts',
     'text.editor_and_cjk',
     'transfer.source_http_files_cancel',
+    'transfer.remy_selected_files',
     'cli.plan_roundtrip',
     'ui.task_visual_matrix',
     'ui.component_state_matrix',

@@ -88,6 +88,39 @@ void publication_tests(const std::filesystem::path& directory) {
     put(directory/L"future.3dgsdl.json",changed(encode_plan(next),"\"schemaVersion\":1","\"schemaVersion\":999"));
     rejects([&]{read_plan(directory/L"future.3dgsdl.json");},"future file opened");
 }
+void remy_persistence_tests(const std::filesystem::path& directory) {
+    auto plan=make_empty_plan();
+    require(bool(canonical_share_url(L"https://app.insta360.com/3dspace/detail/GS3D000",plan.source)),
+            "Insta360 sample rejected");
+    const auto legacy=encode_plan(plan);
+    require(legacy==encode_redacted_plan(plan)&&encode_plan(decode_plan(legacy))==legacy&&
+            legacy.find("\"shareUrl\":\"https://app.insta360.com/3dspace/detail/GS3D000\"")!=legacy.npos,
+            "Insta360 plan encoding changed");
+
+    const std::string path="https://www.remy3d.cn/share/";
+    const std::string token="eyJzZXJpYWxpemUiOiIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiJ9";
+    const auto url=path+token+"."+std::string(64,'a');
+    require(bool(canonical_share_url(std::wstring(url.begin(),url.end()),plan.source)),"Remy3D sample rejected");
+    plan.resources={{"model",L"3DGS.sog",L"SOG",L"空间.sog",true,98765}};
+    const auto file=directory/L"Remy3D.3dgsdl.json";
+    save_plan_atomic(file,plan);
+    const auto encoded=bytes(file);
+    require(read_plan(file)==plan,"saved Remy3D plan cannot be reopened");
+    const auto diagnostic=encode_redacted_plan(plan);
+    const std::string marker="dpapi-user-v1:";
+    require(encoded.find(marker)!=encoded.npos&&diagnostic.find(marker)==diagnostic.npos&&
+            diagnostic.find("\"shareUrl\":\"[redacted]\"")!=diagnostic.npos,"wrong Remy3D encoding mode");
+    for(const auto* output:{&encoded,&diagnostic})
+        require(output->find(token)==output->npos&&output->find(path)==output->npos&&
+                output->find(std::string(64,'a'))==output->npos,"Remy3D credential disclosed");
+    rejects([&]{decode_plan(diagnostic);},"diagnostic data was accepted as a plan");
+    rejects([&]{decode_plan(changed(diagnostic,"[redacted]",url));},"plaintext Remy3D share accepted");
+    rejects([&]{decode_plan(changed(encoded,marker,marker+"gg"));},"non-hex protected data accepted");
+    rejects([&]{decode_plan(changed(encoded,marker,marker+"0"));},"odd-length protected data accepted");
+    auto wrongPlan=plan.planId;
+    wrongPlan[0]=wrongPlan[0]=='0'?'1':'0';
+    rejects([&]{decode_plan(changed(encoded,plan.planId,wrongPlan));},"credential from another plan accepted");
+}
 void async_tests(const std::filesystem::path& directory) {
     std::mutex mutex;std::condition_variable condition;bool stopped{};unsigned notifications{};
     IoWorker worker([&]{std::lock_guard lock(mutex);++notifications;condition.notify_all();},[&]{std::lock_guard lock(mutex);stopped=true;condition.notify_all();},{8,120});
@@ -136,7 +169,7 @@ void async_tests(const std::filesystem::path& directory) {
 }
 }
 int main() {
-    try{Fixture fixture;codec_tests();publication_tests(fixture.directory);async_tests(fixture.directory);std::cout<<"strict_utf8_json=passed atomic_failure_preservation=passed fifo_snapshot_dirty=passed async_stop=passed\n";return 0;}
+    try{Fixture fixture;codec_tests();publication_tests(fixture.directory);remy_persistence_tests(fixture.directory);async_tests(fixture.directory);std::cout<<"strict_utf8_json=passed atomic_failure_preservation=passed protected_share=passed fifo_snapshot_dirty=passed async_stop=passed\n";return 0;}
     catch(const StorageError& error){std::wcerr<<error.detail().message<<L"\n";return 1;}
     catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }

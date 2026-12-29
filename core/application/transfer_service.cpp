@@ -75,7 +75,12 @@ std::string encode_report(const Completion &c) {
       ",\"planId\":" + quote(net::wide(c.request->plan.planId)) +
       ",\"terminal\":" + quote(terminal(c.view.terminal)) +
       ",\"error\":" + quote(c.view.error) +
-      ",\"warning\":" + quote(c.report.warning) + ",\"files\":[";
+      ",\"warning\":" + quote(c.report.warning) + ",\"skippedIds\":[";
+  for (std::size_t i = 0; i < c.report.skippedIds.size(); ++i) {
+    if (i) out += ',';
+    out += quote(net::wide(c.report.skippedIds[i]));
+  }
+  out += "],\"files\":[";
   bool first = true;
   for (const auto &f : c.report.files) {
     if (!first)

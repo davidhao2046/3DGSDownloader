@@ -2,10 +2,13 @@
 #include <winsock2.h>
 #include <windows.h>
 // clang-format on
+#include "adapters/sources/insta360.hpp"
+#include "adapters/sources/remy3d.hpp"
 #include "core/application/plan_service.hpp"
 #include "core/application/transfer_service.hpp"
 #include "infra/net/bounded_json.hpp"
 #include "infra/storage/plan_storage.hpp"
+#include <algorithm>
 #include <condition_variable>
 #include <fstream>
 #include <iostream>
@@ -50,6 +53,185 @@ std::string replace(std::string s, std::string_view a, std::string_view b) {
   s.replace(p, a.size(), b);
   return s;
 }
+namespace remy_fixture {
+// Entirely synthetic share with id 0123456789abcdef0123456789abcdef.
+inline std::string token(bool enabled = true) {
+  std::string payload =
+      enabled
+          ? "eyJzZXJpYWxpemUiOiIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIs"
+            "InNoYXJlTG9jYWwiOnRydWUsInNoYXJlQXVkaW8iOnRydWV9"
+          : "eyJzZXJpYWxpemUiOiIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIs"
+            "InNoYXJlTG9jYWwiOmZhbHNlLCJzaGFyZUF1ZGlvIjpmYWxzZX0";
+  return payload + "." + std::string(64, 'a');
+}
+inline std::wstring link(bool enabled = true) {
+  return L"https://www.remy3d.cn/share/" + gsdl::net::wide(token(enabled));
+}
+inline std::string page(bool enabled = true, std::string signature = "fixture") {
+  std::string html =
+      R"(<script type="application/json" data-nuxt-data="nuxt-app" data-ssr="true" id="__NUXT_DATA__">)"
+      R"([["ShallowReactive",1],{"data":2},["ShallowReactive",3],{"model-share-init-)" +
+      token(enabled) +
+      R"(":4},{"modelData":5},{"code":6,"data":7},200,)"
+      R"({"modelInfo":8,"shareAudio":11},)"
+      R"({"serialize":9,"status":10,"displayUrls":12,"hasAudio":11},)"
+      R"("0123456789abcdef0123456789abcdef",2,true,)"
+      R"({"sog":13,"camera":14,"json":15,"video":16,"localVideo":17,)"
+      R"("audio":18,"cover":19,"splat":20,"pcd":21,"transforms":22,"ply":23})";
+  for (const auto *path : {"output/3DGS.sog", "output/cameras.json",
+                           "output/3DGS.json", "output/display_video.mp4",
+                           "output/3DGS.mp4", "input/audio.mp3",
+                           "input/cover.jpg", "output/3DGS.splat",
+                           "input/pcd.ply", "input/transforms.json"}) {
+    html += ",\"https://remycdn.remy3d.cn/0123456789abcdef0123456789abcdef/";
+    html += path;
+    html += "?sign=" + signature + "\"";
+  }
+  return html + ",null]</script>";
+}
+struct Probe final : net::Http {
+  unsigned pages{}, probes{};
+  unsigned forceStatus{};
+  bool expireOnce{};
+  void get(std::wstring_view url, net::Route route, bool probe,
+           const net::OnHeaders &headers, const net::OnBytes &bytes,
+           const net::Check &check) override {
+    check();
+    if (route == net::Route::remy_page) {
+      expect(url == link() && !probe, "Remy share page route");
+      const auto body = page(true, ++pages == 1 ? "first" : "second");
+      if (headers({200, body.size(), {}}))
+        bytes(body);
+      return;
+    }
+    expect(route == net::Route::remy_asset && probe,
+           "Remy assets use probe route");
+    auto parsed = net::parse_url(url, route);
+    ++probes;
+    unsigned status = forceStatus;
+    if (!status && expireOnce && pages == 1)
+      status = 403;
+    if (!status && parsed.path.ends_with(L"/pcd.ply"))
+      status = 404;
+    if (!status && parsed.path.ends_with(L"/transforms.json"))
+      status = 410;
+    if (status)
+      headers({status, {}, {}});
+    else
+      expect(!headers({206, 1, L"bytes 0-0/555"}), "probe ignores body");
+  }
+};
+
+void verify() {
+  PlanService plan;
+  expect(plan.edit("source.shareUrl", {}, link()).success, "Remy plan");
+  auto request = plan.snapshot();
+  const auto &source = request->plan.source;
+  expect(net::parse_url(link(), net::Route::remy_page).secure &&
+             std::string_view(sources::adapter_version_for(source)) ==
+                 "remy3d-nuxt-v1",
+         "Remy adapter version and HTTPS");
+  auto parse = [&](std::string_view html) {
+    return sources::parse_remy3d(html, source);
+  };
+  auto html = page();
+  auto assets = parse(html);
+  expect(assets.size() == 10, "Remy known assets only");
+  expect(assets[0].descriptor.outputName == L"3DGS.sog" &&
+             assets[1].descriptor.outputName == L"cameras.json" &&
+             assets[2].descriptor.outputName == L"3DGS.json",
+         "Remy primary files keep exact names");
+  auto refreshed = parse(page(true, "new-signature"));
+  for (std::size_t i = 0; i < assets.size(); ++i) {
+    expect(assets[i].descriptor.included == (i < 3),
+           "Remy three recommended defaults");
+    expect(assets[i].descriptor == refreshed[i].descriptor &&
+               assets[i].signedUrl != refreshed[i].signedUrl,
+           "Remy signatures do not change identity");
+  }
+  auto restricted = parse(replace(html, "2,true,", "2,false,"));
+  expect(restricted.size() == 9 &&
+             std::none_of(restricted.begin(), restricted.end(), [](auto &r) {
+               return r.descriptor.outputName == L"audio.mp3";
+             }),
+         "Remy page may withhold audio");
+  Source disabled;
+  expect(canonical_share_url(link(false), disabled).success,
+         "disabled sharing fixture");
+  auto hidden = sources::parse_remy3d(page(false), disabled);
+  expect(hidden.size() == 8 &&
+             std::none_of(hidden.begin(), hidden.end(), [](auto &r) {
+               return r.descriptor.outputName == L"audio.mp3" ||
+                      r.descriptor.outputName == L"3DGS.mp4";
+             }),
+         "token may withhold audio and local video");
+  expect(parse(replace(replace(html, "\"cover\":19", "\"cover\":23"),
+                       "\"pcd\":21,", ""))
+                 .size() == 8,
+         "missing and null URLs do not cause requests");
+  rejects([&] { parse(replace(html, token(), "other")); },
+          "Nuxt must include this share key");
+  rejects([&] { parse(replace(html, "0123456789abcdef", "abcdef0123456789")); },
+          "reject other model id");
+  rejects([&] { parse(replace(html, ",200,", ",403,")); },
+          "reject private share");
+  rejects([&] { parse(replace(html, "2,true,", "1,true,")); },
+          "reject unfinished share");
+  rejects([&] { parse(replace(html, "\"json\":15", "\"json\":9999")); },
+          "reject out of range references");
+  rejects([&] { parse(replace(html, "\"modelInfo\":8", "\"modelInfo\":7")); },
+          "reject cyclic model reference");
+  rejects([&] { parse(html + html); }, "reject duplicate Nuxt payload");
+  rejects([&] { parse(replace(html, "remycdn.remy3d.cn", "evil.example")); },
+          "reject other CDN");
+  rejects([&] { parse(replace(html, "/0123456789abcdef", "/abcdef0123456789")); },
+          "reject other project path");
+  rejects([&] { parse(replace(html, "output/3DGS.sog", "output/../3DGS.sog")); },
+          "reject path traversal");
+  for (const auto *url : {L"http://remycdn.remy3d.cn/file",
+                          L"https://www.remy3d.cn/file",
+                          L"https://remycdn.remy3d.cn:444/file",
+                          L"https://remycdn.remy3d.cn.evil.example/file",
+                          L"https://user:pass@remycdn.remy3d.cn/file",
+                          L"https://insta360-app-hz.oss-cn-hangzhou.aliyuncs.com/file"})
+    rejects([&] { net::parse_url(url, net::Route::remy_asset); },
+            "isolated Remy HTTPS resource route");
+  rejects([&] { net::parse_url(link(), net::Route::page); },
+          "Insta page route rejects Remy");
+  rejects([&] { net::parse_url(assets[0].signedUrl, net::Route::asset); },
+          "Insta asset route rejects Remy");
+  rejects([&] { net::parse_url(::link, net::Route::remy_page); },
+          "Remy page route rejects Insta");
+  Probe http;
+  http.expireOnce = true;
+  auto resolved = sources::resolve(request, http, [] {});
+  expect(http.pages == 2 && http.probes == 11 &&
+             resolved.resources.size() == 8 &&
+             resolved.skipped == std::vector<std::wstring>{L"pcd.ply",
+                                                           L"transforms.json"},
+         "refresh once, skip only 404 and 410");
+  std::vector<Resource> rows;
+  for (const auto &r : resolved.resources) {
+    expect(r.descriptor.expectedBytes == 555 &&
+               r.signedUrl.ends_with(L"?sign=second"),
+           "refreshed assets and probe sizes");
+    rows.push_back(r.descriptor);
+  }
+  expect(plan.acceptResolved(request, rows, sources::adapter_version_for(source))
+                 .success &&
+             storage::encode_plan(plan.snapshot()->plan).find("sign=") ==
+                 std::string::npos,
+         "signed CDN URLs never enter persisted plan");
+  for (unsigned status : {404u, 403u, 400u}) {
+    Probe failure;
+    failure.forceStatus = status;
+    rejects([&] { sources::resolve(request, failure, [] {}); },
+            "reject all missing or fatal probes");
+    expect(failure.pages == (status == 403 ? 2u : 1u),
+           "Remy probe refresh bounded");
+  }
+}
+} // namespace remy_fixture
 enum class Mode {
   good,
   unknown,
@@ -316,11 +498,16 @@ int wmain(int argc, wchar_t **argv) {
     expect(parsed.size() == 1 && parsed[0].descriptor.included &&
                parsed[0].descriptor.format == L"SOG",
            "parse real-shaped fixture");
-    auto cameraPage=replace(replace(page(),"\"fileFormat\":\"sog\"","\"fileFormat\":\"json\""),"model.sog","2_cameras.json");
-    auto cameraParsed=sources::parse_insta360(cameraPage,"GS3Dtest");
-    expect(cameraParsed.size()==1 && cameraParsed[0].descriptor.included,"camera data is recommended for new plans");
-    auto otherJson=sources::parse_insta360(replace(cameraPage,"2_cameras.json","metadata.json"),"GS3Dtest");
-    expect(!otherJson[0].descriptor.included,"arbitrary json is not automatically selected");
+    remy_fixture::verify();
+    auto instaPage = replace(
+        page(), "}]",
+        R"(},{"fileFormat":"json","md5":"","url":"https://insta360-app-hz.oss-cn-hangzhou.aliyuncs.com/3dgs/GS3Dtest/2_cameras.json"},)"
+        R"({"fileFormat":"json","md5":"","url":"https://insta360-app-hz.oss-cn-hangzhou.aliyuncs.com/3dgs/GS3Dtest/metadata.json"}])");
+    auto defaults = sources::parse_insta360(instaPage, "GS3Dtest");
+    expect(defaults.size() == 3 && defaults[0].descriptor.included &&
+               defaults[1].descriptor.included &&
+               !defaults[2].descriptor.included,
+           "Insta selects model and cameras but not arbitrary JSON");
     expect(sources::parse_insta360(
                replace(page(), "fixture-only", "different-signature"),
                "GS3Dtest")[0]

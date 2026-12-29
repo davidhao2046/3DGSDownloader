@@ -213,7 +213,7 @@ void failure(int exitCode, std::string_view code, std::wstring_view message,
   std::cout << "}\n";
 }
 void help() {
-  std::cout << "3DGSDownloaderCli - plans and public Insta360 downloads\n"
+  std::cout << "3DGSDownloaderCli - plans and public Insta360 / Remy3D downloads\n"
                "  resolve URL --out PLAN [--output-dir DIR] [--overwrite]\n"
                "  download PLAN [--output-dir DIR]\n"
                "  new [--fixture] --out PATH [--overwrite]\n"
@@ -270,7 +270,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     std::cout << "{\"ok\":true,\"command\":" << quote(arguments.command)
               << ",\"state\":" << state(*service)
-              << ",\"plan\":" << storage::encode_plan(service->snapshot()->plan)
+              << ",\"plan\":" << storage::encode_redacted_plan(service->snapshot()->plan)
               << "}\n";
     return 0;
   } catch (const CliError &error) {
