@@ -9,7 +9,27 @@ Result PlanService::acceptResolved(Snapshot request,std::vector<Resource> resour
         return {false,false,L"解析期间计划已改变，已忽略旧结果；请重新解析"};
     if(current->plan.internalFixture||current->plan.source.shareUrl.empty()||resources.empty())return {false,false,L"解析结果没有有效来源或资源"};
     auto next=current->plan;
-    for(auto& r:resources){auto old=std::find_if(next.resources.begin(),next.resources.end(),[&](const auto& value){return value.id==r.id;});if(old!=next.resources.end()){r.outputName=old->outputName;r.included=old->included;}}
+    const bool refreshRemy=next.source.provider=="remy3d" && !next.resources.empty();
+    for(auto& r:resources) {
+        auto old=std::find_if(next.resources.begin(),next.resources.end(),[&](const auto& value){return value.id==r.id;});
+        if(old==next.resources.end()) {
+            if(refreshRemy) r.included=false;
+            continue;
+        }
+        if(refreshRemy && old->included && old->expectedBytes && r.expectedBytes && old->expectedBytes!=r.expectedBytes)
+            return {false,false,L"所选文件大小已改变，请重新创建任务并确认下载内容"};
+        r.outputName=old->outputName;
+        r.included=old->included;
+    }
+    // Keep the user's choices across temporary gaps in a share. The transfer
+    // service records missing selections and never downloads substitutes.
+    if(refreshRemy) {
+        const auto available=resources.size();
+        for(const auto &old:next.resources) {
+            if(std::none_of(resources.begin(),resources.begin()+available,[&](const auto &r){return r.id==old.id;}))
+                resources.push_back(old);
+        }
+    }
     next.resources=std::move(resources);next.source.adapterVersion=std::move(adapterVersion);return document_.apply(std::move(next));
 }
 const std::vector<ParameterSchema>& PlanService::schema()const{

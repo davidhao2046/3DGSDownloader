@@ -30,6 +30,22 @@ creationui::Model model(std::wstring_view state) {
            {L"3_3DGS.voxel.zip",L"1.4 MB",false},{L"4_effect_1.mp4",L"12.1 MB",false},
            {L"5_effect_2.mp4",L"17.3 MB",false}};
   m.submitEnabled=true;m.recentEnabled=true;
+  if(state==L"remy" || state==L"remy-scroll") {
+    m.expanded=true;
+    m.linkText=L"https://www.remy3d.cn/share/…";
+    m.preview=L"子文件夹：Remy3D_0123456789abcdef0123456789abcdef";
+    m.hint=L"Remy3D · 已跳过 2 个不可用文件 · 可展开下载内容调整选择";
+    m.selectionSummary=L"SOG 模型、相机数据、初始视角 · 3 个文件";
+    m.files={{L"SOG 模型  ·  3DGS.sog",L"11.2 MB",true},
+             {L"相机数据  ·  cameras.json",L"414.0 KB",true},
+             {L"初始视角  ·  3DGS.json",L"430 B",true},
+             {L"展示视频  ·  display_video.mp4",L"3.5 MB",false},
+             {L"场景视频  ·  3DGS.mp4",L"22.0 MB",false},
+             {L"音频  ·  audio.mp3",L"4.8 MB",false},
+             {L"封面  ·  cover.jpg",L"304.8 KB",false},
+             {L"SPLAT 模型  ·  3DGS.splat",L"10.6 MB",false}};
+    if(state==L"remy-scroll") {m.firstFile=7;m.focus=creationui::fileBase+7;}
+  }
   if(state==L"expanded") {m.expanded=true;m.files[3].checked=true;m.files[4].checked=true;}
   if(state==L"error") {
     m.files.clear();m.error=true;m.submitEnabled=false;m.focus=creationui::link;
@@ -73,17 +89,19 @@ int wmain(int argc,wchar_t **argv) {
   try {
     tx::Rasterizer text;g::SkiaCanvas canvas(fs::absolute(argv[1]));fs::create_directories(argv[2]);
     for(float dpi:{1.f,1.5f,2.f}) for(auto size:{std::pair{1280,800},std::pair{960,640}})
-      for(std::wstring_view state:{L"collapsed",L"expanded",L"error",L"zero-selection"}) {
+      for(std::wstring_view state:{L"collapsed",L"expanded",L"error",L"zero-selection",L"remy",L"remy-scroll"}) {
         Frame f;f.width=unsigned(size.first*dpi);f.height=unsigned(size.second*dpi);f.dpi=dpi;
         taskui::render_task_list(f,background());
         f.overlayBoxes=f.boxes.size();f.overlayTexts=f.texts.size();
         f.boxes.push_back({{0,0,float(size.first),float(size.second)},gsdl::theme::creation::modalMask});
         auto m=model(state);auto l=creationui::render(f,text,m);
         check_layout(float(size.first),float(size.second),m,l);
+        if(state==L"remy-scroll")require(l.first+l.visible==8 && l.visible>0,"last Remy3D file unreachable");
+        if(state==L"remy")require(l.first==0 && l.visible>=3,"Remy3D defaults hidden");
         render_frame(canvas,text,f);
         bitmap(fs::path(argv[2])/(L"create-"+std::wstring(state)+L"-"+std::to_wstring(int(dpi*96))+L"dpi-"+std::to_wstring(size.first)+L".bmp"),canvas);
       }
-    std::cout<<"page_visual_tests: "<<checks<<" checks passed; 24 native page captures\n";
+    std::cout<<"page_visual_tests: "<<checks<<" checks passed; 36 native page captures\n";
   }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}
   return 0;
 }

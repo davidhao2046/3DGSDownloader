@@ -60,7 +60,10 @@ struct App {
   std::string selectedTask, expandedTaskId, ioTaskId, commandTaskId;
   enum class Screen { list, create } screen{Screen::list};
   std::wstring newLink, newDirectory, lastDirectory, lastUsedBaseDirectory;
-  gsdl::SelectionPreferences selectionPreferences;
+  gsdl::SelectionPreferences selectionPreferences, remySelectionPreferences;
+  gsdl::SelectionPreferences &preferences_for(const gsdl::Source &source) {
+    return source.provider=="remy3d" ? remySelectionPreferences : selectionPreferences;
+  }
   std::unique_ptr<gsdl::desktop::FolderOpener> folderOpener;
   bool folderStopped{true};
   std::string lastOpenedTask;
@@ -82,7 +85,8 @@ struct App {
   int modalReturnFocus=taskui::NewTask;
   std::optional<std::size_t> expansionAnchor;
   bool creationStopped{true}, creationExpanded{};
-  std::size_t creationFirstFile{};
+  std::size_t creationFirstFile{}, creationSkipped{};
+  std::wstring creationError;
   creationui::Model creation_model() const;
   creationui::Layout creation_layout() const {return creationui::layout(width/dpi,height/dpi,creation_model());}
   gsdl::PlanService creationPlan;
@@ -112,6 +116,7 @@ struct App {
   gsdl::PlanService &plans() { return current()->plans; }
   const gsdl::PlanService &plans() const { return current()->plans; }
   void new_task(bool paste = false);
+  void begin_creation(std::wstring link);
   void create_task(bool start);
   void browse_directory(bool defaults=false);
   void directory_menu(bool settings);
@@ -504,7 +509,8 @@ struct App {
                      ? std::wstring(gsdl::task_state_label(current()->state))
                      : current()->error;
         if (current()->state == gsdl::TaskState::Succeeded)
-          status += L"；原文件已校验并保存";
+          status += current()->report.warning.empty() ? L" · 原文件已校验并保存"
+                                                      : L" · "+current()->report.warning;
       }
       sanitize_selection();
     }
@@ -600,7 +606,8 @@ struct App {
       return false;
     if(screen==Screen::list && id>=taskui::ExpandBase && id<taskui::FileBase) return true;
     if(screen==Screen::list && id>=taskui::RevealBase && id<taskui::RowBase) return can_reveal(task_at(id-taskui::RevealBase));
-    if(screen == Screen::create && id >= taskui::FileBase && id < taskui::RevealBase) return true;
+    if(screen == Screen::create && id >= taskui::FileBase && id < taskui::RevealBase)
+      return creationExpanded && std::size_t(id-taskui::FileBase)<creationPlan.snapshot()->plan.resources.size();
     if (screen == Screen::list && id >= taskui::FileBase && id < taskui::RevealBase) {
       const auto n=std::size_t(id-taskui::FileBase);
       const auto owner=expanded_entry();
@@ -1263,6 +1270,13 @@ struct App {
       }
     }
     CloseClipboard();
+    if (!copy && screen==Screen::create && focus==Link && !e.composing()) {
+      gsdl::Source parsed;
+      if (gsdl::canonical_share_url(e.draft(),parsed) && !parsed.shareUrl.empty() && commit_focus()) {
+        begin_editor();
+        e.select_all();
+      }
+    }
     publish();
   }
   void key(WPARAM k, LPARAM lp) {
@@ -1290,8 +1304,8 @@ struct App {
         } else if (screen == Screen::create) {
           order = {Link, Directory, RecentDirectory, BrowseDirectory, CreateDetails};
           if(creationExpanded) {
-            const auto visible=creation_layout();
-            for(std::size_t i=visible.first;i<visible.first+visible.visible;++i) order.push_back(taskui::FileBase+int(i));
+            const auto n=creationPlan.snapshot()->plan.resources.size();
+            for(std::size_t i=0;i<n;++i) order.push_back(taskui::FileBase+int(i));
           }
           order.insert(order.end(),{DismissCreate,CreateDownload,CloseCreate});
         }
@@ -1318,6 +1332,12 @@ struct App {
               (index + (shift ? int(order.size()) - 1 : 1)) % int(order.size());
           if (enabled(order[index]))
             break;
+        }
+        if (screen==Screen::create && order[index]>=taskui::FileBase && order[index]<taskui::RevealBase) {
+          const auto l=creation_layout();
+          auto row=std::size_t(order[index]-taskui::FileBase);
+          if(row<l.first) creationFirstFile=row;
+          else if(l.visible && row>=l.first+l.visible) creationFirstFile=row-l.visible+1;
         }
         set_focus(order[index]);
       }

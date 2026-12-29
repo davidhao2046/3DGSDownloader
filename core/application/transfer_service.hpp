@@ -1,5 +1,5 @@
 #pragma once
-#include "adapters/sources/insta360.hpp"
+#include "adapters/sources/resolver.hpp"
 #include <filesystem>
 #include <mutex>
 
@@ -41,12 +41,14 @@ struct Progress {
   std::optional<std::uint64_t> total;
   std::size_t completedFiles{}, fileCount{};
   std::vector<FileReceipt> published;
+  std::size_t skippedFiles{};
 };
 using NotifyProgress = std::function<void(const Progress &)>;
 struct Report {
   std::vector<FileReceipt> files;
   std::filesystem::path receiptPath;
   std::wstring warning;
+  std::vector<std::string> skippedIds;
 };
 bool compatible(Snapshot, const sources::ResolvedSource &);
 void download(Snapshot, const sources::ResolvedSource &, net::Http &,

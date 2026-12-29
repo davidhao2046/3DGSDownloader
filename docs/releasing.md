@@ -9,7 +9,7 @@
 ```powershell
 .\third_party\prepare.ps1
 .\tools\build.ps1 -Configuration Release -Verify
-.\tools\package.ps1 -Version 0.1.0-beta.1 -BuildDirectory build/windows-release
+.\tools\package.ps1 -Version 0.2.0-beta.1 -BuildDirectory build/windows-release
 ```
 
 正式打包要求 Git 工作树干净。脚本核对 Release 构建收据、源码及产物哈希，并检查 x64 格式、依赖锁和包内白名单；展开后校验文件并运行 CLI 帮助。输出位于 `artifacts/releases/<版本>/`，包含 ZIP 与 `SHA256SUMS`，不会覆盖已有版本目录。
@@ -20,7 +20,7 @@
 
 构建任务只有仓库读取权限，checkout 不保留凭据；独立发布任务拥有创建 Release 所需的 contents 写权限。成功后生成 **Draft / Pre-release**，附 ZIP 和 SHA-256 清单。版本已存在时不覆盖资产。已有标签必须指向本次构建提交（支持带注释标签）；手动运行时若标签不存在，则为该提交创建标签。标签指向不一致时停止发布，不移动旧标签。
 
-托管 runner 缺少所需 Vulkan 呈现设备，使用与 PR 相同的 `tools/test-hosted.ps1`，只排除 `graphics.skia_vulkan_worker`。其余当前 10 项领域、下载、存储、CLI、文本和栅格矩阵测试必须实际执行并通过；脚本核对注册清单与结果，拒绝漏测或跳过。不能将这一步描述为完整 GPU 或真实 UI 验收。
+托管 runner 缺少所需 Vulkan 呈现设备，使用与 PR 相同的 `tools/test-hosted.ps1`，只排除 `graphics.skia_vulkan_worker`。其余当前 11 项领域、下载、存储、CLI、文本和栅格矩阵测试必须实际执行并通过；脚本核对注册清单与结果，拒绝漏测或跳过。不能将这一步描述为完整 GPU 或真实 UI 验收。
 
 发布草稿前，应下载本次 CI 生成的 ZIP，校验 SHA-256，并在支持的 Windows 设备上检查实际窗口呈现、新建弹层、中文文字、关闭及重开。涉及下载或偏好行为的变更，还需验证对应真实流程。测试记录与发布包必须对应同一提交。
 

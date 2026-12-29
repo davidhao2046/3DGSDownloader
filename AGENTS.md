@@ -3,7 +3,7 @@
 先读 README.md、docs/architecture.md、docs/usage.md 和 docs/building.md，再开始实现。保留既有架构与交互契约；外部参考工程保持只读。
 
 - 默认 Windows x64，C++20 + Win32 + 自有控件 + Skia 栅格 + Vulkan 呈现，CMake/Ninja/MSVC。更换路线必须记录原因、体验差异与验证结果。
-- 业务范围是无需登录的影石 3D 时光舱公开链接原文件下载。不要自动加入模型训练、格式转换、3D 预览或时间轴。
+- 业务范围是无需登录的影石 3D 时光舱和 Remy3D 公开链接原文件下载。不要自动加入模型训练、格式转换、3D 预览或时间轴。
 - 不整包复制外部工程或安装目录资源。复用前拆分依赖，核对来源、许可证和文件哈希；第三方声明与锁文件必须保留。
 - DocumentStore 是下载计划与业务编辑历史的唯一所有者；WorkspaceStore、SelectionStore、TaskCoordinator 独立。UI 可有草稿，不能有第二份可编辑业务模型或业务撤销栈。
 - GUI/CLI/自动化调用同一应用服务；菜单、工具栏、右键和快捷键共用 ActionRegistry。

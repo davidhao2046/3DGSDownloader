@@ -121,11 +121,16 @@ Url parse_url(std::wstring_view value, Route route) {
   if (route == Route::loopback_test) {
     if (u.host != L"127.0.0.1" || c.nScheme != INTERNET_SCHEME_HTTP)
       throw Error(L"测试地址必须为本机回环 HTTP");
-  } else if (!u.secure || u.port != 443 ||
-             (route == Route::page
-                  ? u.host != L"app.insta360.com"
-                  : u.host != L"insta360-app-hz.oss-cn-hangzhou.aliyuncs.com"))
-    throw Error(L"来源域名或协议不在已验证范围，请更新适配器");
+  } else {
+    const bool trusted =
+        (route == Route::page && u.host == L"app.insta360.com") ||
+        (route == Route::asset &&
+         u.host == L"insta360-app-hz.oss-cn-hangzhou.aliyuncs.com") ||
+        (route == Route::remy_page && u.host == L"www.remy3d.cn") ||
+        (route == Route::remy_asset && u.host == L"remycdn.remy3d.cn");
+    if (!u.secure || u.port != 443 || !trusted)
+      throw Error(L"来源域名或协议不在已验证范围，请更新适配器");
+  }
   u.target = u.path;
   if (c.dwExtraInfoLength)
     u.target.append(c.lpszExtraInfo, c.dwExtraInfoLength);
@@ -200,7 +205,11 @@ void WinHttp::get(std::wstring_view requested, Route route, bool probe,
                (route == Route::loopback_test ? L":" + std::to_wstring(u.port)
                                               : L"") +
                next;
-      parse_url(next, route);
+      auto destination = parse_url(next, route);
+      // A redirect must not substitute a different share or file on the CDN.
+      if ((route == Route::remy_page || route == Route::remy_asset) &&
+          destination.path != u.path)
+        throw Error(L"Remy3D 重定向更改了分享或资源路径，已停止请求");
       current = std::move(next);
       continue;
     }
@@ -237,7 +246,7 @@ void WinHttp::get(std::wstring_view requested, Route route, bool probe,
       if (h.length && received > *h.length)
         throw Error(L"响应超过声明长度", 0, 0, true);
       onBytes(std::string_view(data.data(), read));
-      if (!probe && route == Route::asset) {
+      if (!probe && (route == Route::asset || route == Route::remy_asset)) {
         for (unsigned left = testChunkDelayMs_; left;) {
           check();
           auto step = std::min(20u, left);

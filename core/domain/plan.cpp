@@ -1,4 +1,5 @@
 #include "plan.hpp"
+#include "bounded_json.hpp"
 #include <Windows.h>
 #include <algorithm>
 #include <array>
@@ -37,6 +38,76 @@ std::wstring folded(std::wstring_view s){std::wstring out(s);for(auto& c:out)c=s
 bool reserved(std::wstring_view name){auto stem=name.substr(0,name.find(L'.'));while(!stem.empty()&&stem.back()==L' ')stem.remove_suffix(1);const auto n=folded(stem);if(n==L"CON"||n==L"PRN"||n==L"AUX"||n==L"NUL"||n==L"CONIN$"||n==L"CONOUT$")return true;if(n.size()==4&&(n.starts_with(L"COM")||n.starts_with(L"LPT"))&&((n[3]>=L'1'&&n[3]<=L'9')||n[3]==0x00b9||n[3]==0x00b2||n[3]==0x00b3))return true;return false;}
 struct WindowsNameLess { bool operator()(const std::wstring& a,const std::wstring& b)const{return CompareStringOrdinal(a.data(),static_cast<int>(a.size()),b.data(),static_cast<int>(b.size()),TRUE)==CSTR_LESS_THAN;} };
 bool matches(const SaveCapture& a,const SaveCapture& b){return a.sessionId==b.sessionId&&a.saveId==b.saveId&&a.snapshot==b.snapshot&&a.target==b.target;}
+
+constexpr std::wstring_view remy_prefix = L"https://www.remy3d.cn/share/";
+constexpr std::size_t max_share_chars = 4096;
+struct RemyShare {
+    std::string id;
+    bool shareLocal, shareAudio;
+};
+struct InvalidPayload {
+    explicit InvalidPayload(std::wstring_view) {}
+};
+std::optional<std::string> decode_base64url(std::wstring_view token) {
+    constexpr std::wstring_view alphabet =
+        L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const auto padding = token.find(L'=');
+    if (padding != token.npos) {
+        if (token.size() % 4 != 0 ||
+            (token.substr(padding) != L"=" && token.substr(padding) != L"=="))
+            return {};
+        token = token.substr(0, padding);
+    }
+    if (token.empty() || token.size() % 4 == 1) return {};
+    std::string bytes;
+    bytes.reserve(token.size() * 3 / 4);
+    unsigned bits = 0, value = 0;
+    for (const wchar_t c : token) {
+        const auto digit = alphabet.find(c);
+        if (digit == alphabet.npos) return {};
+        value = (value << 6) | static_cast<unsigned>(digit);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            bytes.push_back(static_cast<char>(value >> bits));
+            value &= (1u << bits) - 1;
+        }
+    }
+    if (value != 0) return {}; // Non-zero unused pad bits.
+    return bytes;
+}
+std::optional<RemyShare> parse_remy_share(std::wstring_view url) {
+    if (url.size() > max_share_chars || !url.starts_with(remy_prefix)) return {};
+    const auto token = url.substr(remy_prefix.size());
+    const auto dot = token.find(L'.');
+    if (dot == token.npos || token.size() - dot != 65 ||
+        token.find_first_not_of(L"0123456789abcdefABCDEF", dot + 1) != token.npos)
+        return {};
+    const auto payload = decode_base64url(token.substr(0, dot));
+    if (!payload) return {};
+    try {
+        const auto root = bounded_json::Parser<InvalidPayload>(*payload).parse();
+        const auto& id = root.at("serialize").text();
+        if (id.size() != 32 || id.find_first_not_of("0123456789abcdef") != id.npos)
+            return {};
+        const auto& fields = std::get<bounded_json::Value<InvalidPayload>::Object>(root.data);
+        const auto enabled = [&](std::string_view name) {
+            const auto field = fields.find(name);
+            if (field == fields.end()) return false;
+            const auto flag = std::get_if<bool>(&field->second.data);
+            return flag && *flag;
+        };
+        return RemyShare{id, enabled("shareLocal"), enabled("shareAudio")};
+    } catch (const InvalidPayload&) {
+        return {};
+    }
+}
+}
+bool remy_share_options(std::wstring_view canonicalUrl, bool& shareLocal, bool& shareAudio) {
+    const auto share = parse_remy_share(canonicalUrl);
+    shareLocal = share && share->shareLocal;
+    shareAudio = share && share->shareAudio;
+    return share.has_value();
 }
 Result validate_output_name(std::wstring_view name){
     if(!text(name,240))return fail(L"文件名不能为空、只含空格、超长或包含非法 Unicode/控制字符");
@@ -56,12 +127,19 @@ Result validate_output_directory(std::wstring_view path){
 }
 Result canonical_share_url(std::wstring_view input,Source& result){
     if(input.empty()){result=Source{};return {};}
-    if(!text(input,4096))return fail(L"分享链接包含非法字符或过长");
+    if(!text(input,max_share_chars))return fail(L"分享链接包含非法字符或过长");
+    const auto base=input.substr(0,input.find_first_of(L"?#"));
+    if(base.starts_with(remy_prefix)) {
+        const auto share = parse_remy_share(base);
+        if(!share) return fail(L"Remy3D 分享链接格式无效，请重新复制完整的公开分享链接");
+        result = Source{"remy3d", share->id, std::wstring(base)};
+        return {};
+    }
     constexpr std::wstring_view prefix=L"https://app.insta360.com/3dspace/detail/";
-    if(!input.starts_with(prefix))return fail(L"请输入影石 3D 时光舱 HTTPS 分享链接");
-    const auto base=input.substr(0,input.find_first_of(L"?#"));const auto id=base.substr(prefix.size());
+    if(!base.starts_with(prefix))return fail(L"请输入影石 3D 时光舱或 Remy3D 的 HTTPS 公开分享链接");
+    const auto id=base.substr(prefix.size());
     if(id.size()<5||id.size()>128||!id.starts_with(L"GS3D")||!std::all_of(id.begin(),id.end(),[](wchar_t c){return (c>=L'a'&&c<=L'z')||(c>=L'A'&&c<=L'Z')||(c>=L'0'&&c<=L'9');}))return fail(L"分享链接的时光舱编号无效");
-    result=Source{};result.shareUrl=base;result.captureId.reserve(id.size());for(const auto c:id)result.captureId.push_back(static_cast<char>(c));return {};
+    Source parsed;parsed.shareUrl=base;parsed.captureId.reserve(id.size());for(const auto c:id)parsed.captureId.push_back(static_cast<char>(c));result=std::move(parsed);return {};
 }
 Result validate_plan(const DownloadPlan& plan){
     if(plan.schemaVersion!=1)return fail(L"不支持此计划版本，原文件保持不变");
@@ -69,7 +147,14 @@ Result validate_plan(const DownloadPlan& plan){
     if(!timestamp(plan.createdUtc)||!timestamp(plan.modifiedUtc))return fail(L"计划时间字段无效");
     if(!ascii_id(plan.source.adapterVersion))return fail(L"来源适配器版本无效");
     if(plan.internalFixture){if(plan.source.provider!="internal-fixture"||!plan.source.shareUrl.empty()||plan.source.captureId!="p1-fixture")return fail(L"内部样本来源标记不一致");}
-    else {if(plan.source.provider!="insta360")return fail(L"此计划来源尚不支持");Source canonical;if(auto r=canonical_share_url(plan.source.shareUrl,canonical);!r)return r;if(canonical.shareUrl!=plan.source.shareUrl||canonical.captureId!=plan.source.captureId)return fail(L"持久化来源必须是规范分享链接，不得含查询签名");if(plan.source.shareUrl.empty()&&!plan.resources.empty())return fail(L"真实资源必须关联有效的公开分享来源");}
+    else {
+        Source canonical;
+        if(auto r=canonical_share_url(plan.source.shareUrl,canonical);!r)return r;
+        if(canonical.provider!=plan.source.provider || canonical.captureId!=plan.source.captureId ||
+           canonical.shareUrl!=plan.source.shareUrl)
+            return fail(L"来源、编号和规范分享链接必须一致，不得含查询签名");
+        if(plan.source.shareUrl.empty()&&!plan.resources.empty())return fail(L"真实资源必须关联有效的公开分享来源");
+    }
     if(auto r=validate_output_directory(plan.outputDirectory);!r)return r;
     if(plan.resources.size()>4096)return fail(L"资源数量超过计划上限");
     std::set<std::string> ids;std::set<std::wstring,WindowsNameLess> names;

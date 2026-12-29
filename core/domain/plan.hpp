@@ -50,6 +50,9 @@ Result validate_plan(const DownloadPlan&);
 Result validate_output_directory(std::wstring_view);
 Result validate_output_name(std::wstring_view);
 Result canonical_share_url(std::wstring_view input, Source& result);
+// Only explicitly true flags permit exposing these optional resources.
+// The server remains authoritative for the validity of a public share.
+bool remy_share_options(std::wstring_view canonicalUrl, bool& shareLocal, bool& shareAudio);
 DownloadPlan make_empty_plan();
 DownloadPlan make_internal_fixture();
 
